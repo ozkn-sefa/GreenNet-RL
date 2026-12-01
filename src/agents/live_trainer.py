@@ -4,10 +4,12 @@ Streams training telemetry (reward curves, losses, action frequencies)
 and synchronous Head-to-Head (OSPF vs RL) live testing over WebSockets.
 """
 
+import math
+from pathlib import Path
 import threading
 import time
 import queue
-from typing import Dict, Any, Optional
+from typing import Dict, Any, FrozenSet, Optional
 import numpy as np
 from stable_baselines3 import PPO, DQN
 from stable_baselines3.common.callbacks import BaseCallback
@@ -15,6 +17,95 @@ from stable_baselines3.common.callbacks import BaseCallback
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent
+
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
+DEFAULT_MODELS_DIR: Path = (PROJECT_ROOT / "models").resolve()
+
+# Supported RL algorithms matching GreenRLAgent and LiveTrainingManager implementations.
+SUPPORTED_ALGORITHMS: FrozenSet[str] = frozenset({"PPO", "DQN"})
+
+# Supported topology identifiers aligned with TopologyFactory.create and the dashboard UI.
+TOPOLOGY_ALIASES: Dict[str, str] = {
+    "fattree_k4": "fattree_k4",
+    "k4": "fattree_k4",
+    "fattree-k4": "fattree_k4",
+    "fattree_k6": "fattree_k6",
+    "k6": "fattree_k6",
+    "fattree-k6": "fattree_k6",
+    "nsfnet": "nsfnet",
+    "wan": "nsfnet",
+    "nsfnet_wan": "nsfnet",
+    "abilene": "abilene",
+    "abilenetopology": "abilene",
+    "abilene_wan": "abilene",
+}
+
+# Lower bound matches LiveTrainingManager PPO n_steps=128 (minimum single rollout update);
+# upper bound covers full 100k project training runs with 2x headroom while bounding
+# interactive web server CPU/memory usage.
+MIN_TRAINING_TIMESTEPS: int = 128
+MAX_TRAINING_TIMESTEPS: int = 200_000
+MAX_LEARNING_RATE: float = 1.0
+
+
+def validate_algorithm(algo: str) -> str:
+    """Validate and normalize an RL algorithm identifier against SUPPORTED_ALGORITHMS."""
+    if not isinstance(algo, str):
+        raise ValueError("Algorithm must be a string.")
+    normalized = algo.strip().upper()
+    if normalized not in SUPPORTED_ALGORITHMS:
+        allowed = ", ".join(sorted(SUPPORTED_ALGORITHMS))
+        raise ValueError(f"Unsupported algorithm '{algo}'. Allowed: {allowed}.")
+    return normalized
+
+
+def validate_topology(topology_type: str) -> str:
+    """Validate and canonicalize a topology identifier against TOPOLOGY_ALIASES."""
+    if not isinstance(topology_type, str):
+        raise ValueError("Topology must be a string.")
+    normalized = topology_type.strip().lower()
+    canonical = TOPOLOGY_ALIASES.get(normalized)
+    if canonical is None:
+        allowed = ", ".join(sorted(set(TOPOLOGY_ALIASES.values())))
+        raise ValueError(f"Unsupported topology '{topology_type}'. Allowed: {allowed}.")
+    return canonical
+
+
+def validate_timesteps(timesteps: int) -> int:
+    """Validate training timestep count as a strict integer within safe bounds."""
+    if isinstance(timesteps, bool) or not isinstance(timesteps, int):
+        raise ValueError("Timesteps must be an integer.")
+    if timesteps < MIN_TRAINING_TIMESTEPS or timesteps > MAX_TRAINING_TIMESTEPS:
+        raise ValueError(
+            f"Timesteps must be between {MIN_TRAINING_TIMESTEPS} and {MAX_TRAINING_TIMESTEPS}."
+        )
+    return timesteps
+
+
+def validate_learning_rate(lr: float) -> float:
+    """Validate learning rate as a finite positive number within (0, 1]."""
+    if isinstance(lr, bool) or not isinstance(lr, (int, float)):
+        raise ValueError("Learning rate must be a number.")
+    value = float(lr)
+    if not math.isfinite(value) or value <= 0.0 or value > MAX_LEARNING_RATE:
+        raise ValueError(f"Learning rate must be finite and in (0, {MAX_LEARNING_RATE}].")
+    return value
+
+
+def resolve_model_save_path(
+    algo: str,
+    topology_type: str,
+    models_dir: Optional[Path] = None,
+) -> Path:
+    """Build and verify a model output path strictly contained inside ``models_dir``."""
+    valid_algo = validate_algorithm(algo)
+    valid_topology = validate_topology(topology_type)
+    trusted_root = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
+    filename = f"{valid_algo.lower()}_green_agent_{valid_topology}.zip"
+    candidate = (trusted_root / filename).resolve(strict=False)
+    if not candidate.is_relative_to(trusted_root) or candidate.parent != trusted_root:
+        raise ValueError("Resolved model path escapes trusted models directory.")
+    return candidate
 
 
 class LiveTrainingCallback(BaseCallback):
@@ -77,14 +168,31 @@ class LiveTrainingManager:
     Manages live interactive RL training sessions in a background thread.
     """
 
-    def __init__(self):
+    def __init__(self, models_dir: Optional[Path] = None):
         self.active_thread: Optional[threading.Thread] = None
         self.stop_flag = threading.Event()
         self.telemetry_queue: queue.Queue = queue.Queue()
         self.is_training = False
         self.model = None
+        self.models_dir: Path = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
 
-    def start_training(self, algo: str = "PPO", timesteps: int = 5000, lr: float = 3e-4, topology_type: str = "fattree_k4"):
+    def start_training(
+        self,
+        algo: str = "PPO",
+        timesteps: int = 5000,
+        lr: float = 3e-4,
+        topology_type: str = "fattree_k4",
+    ) -> Dict[str, Any]:
+        # Validate all inputs and output path containment before spawning any worker thread.
+        valid_algo = validate_algorithm(algo)
+        valid_timesteps = validate_timesteps(timesteps)
+        valid_lr = validate_learning_rate(lr)
+        valid_topology = validate_topology(topology_type)
+        model_save_path = resolve_model_save_path(valid_algo, valid_topology, models_dir=self.models_dir)
+        default_k4_path = (self.models_dir / "ppo_green_agent.zip").resolve(strict=False)
+        if not default_k4_path.is_relative_to(self.models_dir):
+            raise ValueError("Default model path escapes trusted models directory.")
+
         if self.is_training:
             return {"status": "error", "message": "Eğitim zaten devam ediyor."}
 
@@ -93,15 +201,15 @@ class LiveTrainingManager:
 
         def _train_worker():
             try:
-                env = GreenNetworkEnv(topology_type=topology_type, max_steps_per_episode=120, training_mode=True)
-                callback = LiveTrainingCallback(self.telemetry_queue, total_timesteps=timesteps)
+                env = GreenNetworkEnv(topology_type=valid_topology, max_steps_per_episode=120, training_mode=True)
+                callback = LiveTrainingCallback(self.telemetry_queue, total_timesteps=valid_timesteps)
 
                 policy_kwargs = dict(net_arch=dict(pi=[128, 128], vf=[128, 128]))
-                if algo == "PPO":
+                if valid_algo == "PPO":
                     self.model = PPO(
                         "MlpPolicy",
                         env,
-                        learning_rate=lr,
+                        learning_rate=valid_lr,
                         n_steps=128,
                         batch_size=32,
                         n_epochs=5,
@@ -112,7 +220,7 @@ class LiveTrainingManager:
                     self.model = DQN(
                         "MlpPolicy",
                         env,
-                        learning_rate=lr,
+                        learning_rate=valid_lr,
                         buffer_size=5000,
                         learning_starts=200,
                         batch_size=32,
@@ -121,25 +229,24 @@ class LiveTrainingManager:
 
                 self.telemetry_queue.put({
                     "type": "train_start",
-                    "algo": algo,
-                    "topology": topology_type,
-                    "total_timesteps": timesteps,
-                    "message": f"{algo} ({topology_type}) Ajan Eğitimi Başlatıldı..."
+                    "algo": valid_algo,
+                    "topology": valid_topology,
+                    "total_timesteps": valid_timesteps,
+                    "message": f"{valid_algo} ({valid_topology}) Ajan Eğitimi Başlatıldı..."
                 })
 
-                self.model.learn(total_timesteps=timesteps, callback=callback)
+                self.model.learn(total_timesteps=valid_timesteps, callback=callback)
 
-                # Save topology-specific and default model
-                import os
-                os.makedirs("models", exist_ok=True)
-                self.model.save(f"models/{algo.lower()}_green_agent_{topology_type}.zip")
-                if topology_type == "fattree_k4":
-                    self.model.save("models/ppo_green_agent.zip")
+                # Save topology-specific and default model strictly inside models_dir.
+                model_save_path.parent.mkdir(parents=True, exist_ok=True)
+                self.model.save(str(model_save_path))
+                if valid_topology == "fattree_k4":
+                    self.model.save(str(default_k4_path))
 
                 self.telemetry_queue.put({
                     "type": "train_complete",
                     "status": "COMPLETED",
-                    "message": f"Model başarıyla eğitildi ve models/{algo.lower()}_green_agent_{topology_type}.zip dosyasına kaydedildi!"
+                    "message": f"Model başarıyla eğitildi ve models/{model_save_path.name} dosyasına kaydedildi!"
                 })
             except Exception as e:
                 self.telemetry_queue.put({
@@ -152,7 +259,7 @@ class LiveTrainingManager:
 
         self.active_thread = threading.Thread(target=_train_worker, daemon=True)
         self.active_thread.start()
-        return {"status": "ok", "message": f"{algo} eğitimi başlatıldı."}
+        return {"status": "ok", "message": f"{valid_algo} eğitimi başlatıldı."}
 
     def stop_training(self):
         if self.is_training:

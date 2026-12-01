@@ -9,24 +9,67 @@ Provides:
 import os
 import json
 import asyncio
+from pathlib import Path
 from typing import Dict, Any, Optional
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 import uvicorn
 
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent
-from src.agents.live_trainer import LiveTrainingManager, LiveHeadToHeadArena
+from src.agents.live_trainer import (
+    LiveTrainingManager,
+    LiveHeadToHeadArena,
+    validate_algorithm,
+    validate_learning_rate,
+    validate_timesteps,
+    validate_topology,
+)
 from src.sdn.mininet_exporter import MininetExporter
 
 app = FastAPI(title="Green SDN RL Network Simulator & Training Studio", version="2.0.0")
 
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
+RESULTS_DIR: Path = (PROJECT_ROOT / "results").resolve()
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def resolve_result_file(filename: str, base_dir: Optional[Path] = None) -> Path:
+    """Resolve a result filename strictly inside the trusted results directory.
+
+    Rejects empty names, null bytes, path separators, drive-qualified or absolute
+    paths, traversal segments, and symlinks or junctions escaping ``base_dir``.
+    """
+    if not filename or "\x00" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    if (
+        "/" in filename
+        or "\\" in filename
+        or ":" in filename
+        or filename in {".", ".."}
+        or Path(filename).name != filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    trusted_root = (base_dir if base_dir is not None else RESULTS_DIR).resolve()
+    try:
+        candidate = (trusted_root / filename).resolve(strict=False)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid filename.") from None
+
+    if not candidate.is_relative_to(trusted_root) or candidate == trusted_root:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    return candidate
 
 
 class SimulationEngine:
@@ -361,16 +404,19 @@ def get_project_report():
 
 @app.get("/results/{filename}")
 def get_results_file(filename: str):
-    file_path = os.path.join("results", filename)
-    if os.path.exists(file_path):
-        return FileResponse(file_path)
-    return HTMLResponse("File not found", status_code=404)
+    """Serve an existing file strictly from the trusted results directory."""
+    file_path = resolve_result_file(filename)
+    return FileResponse(file_path)
 
 
 @app.post("/api/topology/{name}")
 def set_topology(name: str):
-    sim_engine.set_topology(name)
-    return {"status": "ok", "topology": name}
+    try:
+        canonical_topology = validate_topology(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    sim_engine.set_topology(canonical_topology)
+    return {"status": "ok", "topology": canonical_topology}
 
 
 @app.post("/api/scenario/{name}")
@@ -418,12 +464,42 @@ class TrainRequest(BaseModel):
     lr: float = 0.0003
     topology: Optional[str] = None
 
+    @field_validator("algo", mode="before")
+    @classmethod
+    def _validate_algo(cls, value: Any) -> str:
+        return validate_algorithm(value)
+
+    @field_validator("timesteps", mode="before")
+    @classmethod
+    def _validate_timesteps(cls, value: Any) -> int:
+        return validate_timesteps(value)
+
+    @field_validator("lr", mode="before")
+    @classmethod
+    def _validate_lr(cls, value: Any) -> float:
+        return validate_learning_rate(value)
+
+    @field_validator("topology", mode="before")
+    @classmethod
+    def _validate_topology(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_topology(value)
+
 
 @app.post("/api/train/start")
 def start_live_training(req: TrainRequest):
-    topo = req.topology or getattr(sim_engine.env, "topology_type", "fattree_k4")
-    res = training_manager.start_training(algo=req.algo, timesteps=req.timesteps, lr=req.lr, topology_type=topo)
-    return res
+    raw_topo = req.topology if req.topology is not None else getattr(sim_engine.env, "topology_type", "fattree_k4")
+    try:
+        topo = validate_topology(raw_topo)
+        return training_manager.start_training(
+            algo=req.algo,
+            timesteps=req.timesteps,
+            lr=req.lr,
+            topology_type=topo,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @app.post("/api/train/stop")
