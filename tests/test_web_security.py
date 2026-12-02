@@ -20,6 +20,8 @@ from fastapi import HTTPException
 import pytest
 
 from src.agents.live_trainer import (
+    DQN_LEARNING_STARTS,
+    DQN_TRAIN_FREQ,
     LiveTrainingManager,
     MAX_TRAINING_TIMESTEPS,
     MIN_TRAINING_TIMESTEPS,
@@ -408,6 +410,78 @@ def test_train_start_rejects_invalid_learning_rate(
     assert manager.is_training is False
 
 
+@pytest.mark.parametrize("non_finite_lr", [float("nan"), float("inf"), float("-inf")])
+def test_live_training_manager_rejects_non_finite_learning_rates(
+    non_finite_lr: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """REV01-F3. Direct manager calls reject NaN, +Inf, and -Inf before thread startup or file writes."""
+    spawned: list[bool] = []
+    monkeypatch.setattr(
+        threading,
+        "Thread",
+        lambda *args, **kwargs: spawned.append(True),
+    )
+
+    manager = LiveTrainingManager(models_dir=tmp_path)
+    with pytest.raises(ValueError, match="finite"):
+        manager.start_training(algo="PPO", timesteps=1000, lr=non_finite_lr, topology_type="fattree_k4")
+    assert spawned == []
+    assert manager.is_training is False
+    assert manager.state == "IDLE"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad_dqn_timesteps",
+    [
+        MIN_TRAINING_TIMESTEPS,
+        DQN_LEARNING_STARTS - 1,
+        DQN_LEARNING_STARTS,
+        DQN_LEARNING_STARTS + DQN_TRAIN_FREQ - 1,
+    ],
+)
+def test_dqn_rejects_timesteps_below_first_gradient_update(
+    bad_dqn_timesteps: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """REV01-F2 / REV02-C4. DQN enforces rollout-aligned 204-step policy (201..203 overshoot is rejected)."""
+    called = False
+
+    def spy_start(**kwargs: Any) -> Dict[str, Any]:
+        nonlocal called
+        called = True
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server.training_manager, "start_training", spy_start)
+
+    status, _, _ = asgi_request(
+        "POST",
+        "/api/train/start",
+        json_body={
+            "algo": "DQN",
+            "timesteps": bad_dqn_timesteps,
+            "lr": 0.0003,
+            "topology": "fattree_k4",
+        },
+    )
+    assert status == 422
+    assert called is False
+
+    manager = LiveTrainingManager(models_dir=tmp_path)
+    with pytest.raises(ValueError, match="DQN"):
+        manager.start_training(
+            algo="DQN",
+            timesteps=bad_dqn_timesteps,
+            lr=0.0003,
+            topology_type="fattree_k4",
+        )
+    assert manager.is_training is False
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("req_algo", "expected_algo", "req_topo", "expected_topo"),
     [
@@ -485,3 +559,47 @@ def test_live_training_manager_validates_and_confines_model_path(
     assert res["status"] == "ok"
     assert spawned == [True]
     assert manager.is_training is True
+
+
+def test_train_stop_endpoint_preserves_ok_contract_and_reports_non_cancellable_publishing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """O. POST /api/train/stop preserves status='ok' with state/terminated fields and rejects PUBLISHING stops."""
+    isolated_mgr = LiveTrainingManager(models_dir=tmp_path)
+    monkeypatch.setattr(server, "training_manager", isolated_mgr)
+
+    # Idle -> error
+    status, body, _ = asgi_request("POST", "/api/train/stop")
+    assert status == 200
+    payload = json.loads(body.decode("utf-8"))
+    assert payload["status"] == "error"
+    assert payload["state"] == "IDLE"
+    assert payload["terminated"] is True
+
+    # Running -> ok + STOPPING + terminated=False (idempotent on repeat)
+    with isolated_mgr._lock:
+        isolated_mgr._state = "RUNNING"
+        isolated_mgr._active_run_id = 1
+        isolated_mgr.stop_flag = threading.Event()
+
+    for _ in range(2):
+        status, body, _ = asgi_request("POST", "/api/train/stop")
+        assert status == 200
+        payload = json.loads(body.decode("utf-8"))
+        assert payload["status"] == "ok"
+        assert payload["state"] == "STOPPING"
+        assert payload["terminated"] is False
+        assert payload["cancellable"] is True
+        assert payload["run_id"] == 1
+
+    # Publishing -> non-cancellable error
+    with isolated_mgr._lock:
+        isolated_mgr._state = "PUBLISHING"
+    status, body, _ = asgi_request("POST", "/api/train/stop")
+    assert status == 200
+    payload = json.loads(body.decode("utf-8"))
+    assert payload["status"] == "error"
+    assert payload["state"] == "PUBLISHING"
+    assert payload["terminated"] is False
+    assert payload["cancellable"] is False

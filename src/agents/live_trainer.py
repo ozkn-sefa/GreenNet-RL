@@ -4,12 +4,16 @@ Streams training telemetry (reward curves, losses, action frequencies)
 and synchronous Head-to-Head (OSPF vs RL) live testing over WebSockets.
 """
 
+import logging
 import math
+import os
 from pathlib import Path
+import queue
+import shutil
+import tempfile
 import threading
 import time
-import queue
-from typing import Dict, Any, FrozenSet, Optional
+from typing import Dict, Any, FrozenSet, List, Optional, Tuple
 import numpy as np
 from stable_baselines3 import PPO, DQN
 from stable_baselines3.common.callbacks import BaseCallback
@@ -17,6 +21,8 @@ from stable_baselines3.common.callbacks import BaseCallback
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
 DEFAULT_MODELS_DIR: Path = (PROJECT_ROOT / "models").resolve()
@@ -40,12 +46,56 @@ TOPOLOGY_ALIASES: Dict[str, str] = {
     "abilene_wan": "abilene",
 }
 
-# Lower bound matches LiveTrainingManager PPO n_steps=128 (minimum single rollout update);
+# Shared algorithm training hyperparameters used by both LiveTrainingManager and validators.
+PPO_N_STEPS: int = 128
+PPO_BATCH_SIZE: int = 32
+PPO_N_EPOCHS: int = 5
+
+DQN_BUFFER_SIZE: int = 5000
+DQN_LEARNING_STARTS: int = 200
+DQN_BATCH_SIZE: int = 32
+DQN_TRAIN_FREQ: int = 4
+DQN_GRADIENT_STEPS: int = 1
+
+# Intentional project validation policy for minimum rollout-aligned timesteps:
+# - PPO: one full n_steps=128 rollout triggers n_epochs=5 updates without overshoot.
+# - DQN: SB3 triggers train() strictly when num_timesteps > learning_starts (200).
+#   Although 201..203 requested steps trigger one update by overshooting to 204 actual steps
+#   under train_freq=4, project policy requires the rollout-aligned 204-step minimum
+#   (learning_starts + train_freq) rather than the absolute SB3 overshoot threshold.
+MIN_TIMESTEPS_BY_ALGORITHM: Dict[str, int] = {
+    "PPO": PPO_N_STEPS,
+    "DQN": DQN_LEARNING_STARTS + DQN_TRAIN_FREQ,
+}
+
+# Global lower bound preserves backward compatibility when algorithm is unspecified;
 # upper bound covers full 100k project training runs with 2x headroom while bounding
 # interactive web server CPU/memory usage.
-MIN_TRAINING_TIMESTEPS: int = 128
+MIN_TRAINING_TIMESTEPS: int = min(MIN_TIMESTEPS_BY_ALGORITHM.values())
 MAX_TRAINING_TIMESTEPS: int = 200_000
 MAX_LEARNING_RATE: float = 1.0
+
+STATE_IDLE: str = "IDLE"
+STATE_RUNNING: str = "RUNNING"
+STATE_STOPPING: str = "STOPPING"
+STATE_PUBLISHING: str = "PUBLISHING"
+
+
+class _PublicationRollbackError(RuntimeError):
+    """Raised when checkpoint publication fails and rollback cannot restore all destinations."""
+
+    def __init__(self, cause_name: str, preserved_backups: List[Path]) -> None:
+        super().__init__(f"Publication failed ({cause_name}) and rollback failed.")
+        self.cause_name = cause_name
+        self.preserved_backups = preserved_backups
+
+
+class _PublicationRecoveredError(RuntimeError):
+    """Raised when checkpoint publication fails but all modified destinations were restored."""
+
+    def __init__(self, cause_name: str) -> None:
+        super().__init__(f"Publication failed ({cause_name}); previous checkpoints restored.")
+        self.cause_name = cause_name
 
 
 def validate_algorithm(algo: str) -> str:
@@ -71,13 +121,27 @@ def validate_topology(topology_type: str) -> str:
     return canonical
 
 
-def validate_timesteps(timesteps: int) -> int:
-    """Validate training timestep count as a strict integer within safe bounds."""
+def min_timesteps_for_algorithm(algo: Optional[str] = None) -> int:
+    """Return the policy-enforced minimum rollout-aligned timesteps for ``algo``.
+
+    For DQN, 204 (learning_starts + train_freq) is the intentional rollout-aligned
+    project policy; 201..203 can still trigger one SB3 update via rollout overshoot.
+    """
+    if algo is None:
+        return MIN_TRAINING_TIMESTEPS
+    valid_algo = validate_algorithm(algo)
+    return MIN_TIMESTEPS_BY_ALGORITHM[valid_algo]
+
+
+def validate_timesteps(timesteps: int, algo: Optional[str] = None) -> int:
+    """Validate timestep count as a strict integer within policy-enforced algorithm bounds."""
     if isinstance(timesteps, bool) or not isinstance(timesteps, int):
         raise ValueError("Timesteps must be an integer.")
-    if timesteps < MIN_TRAINING_TIMESTEPS or timesteps > MAX_TRAINING_TIMESTEPS:
+    min_steps = min_timesteps_for_algorithm(algo)
+    if timesteps < min_steps or timesteps > MAX_TRAINING_TIMESTEPS:
+        algo_label = f" for {validate_algorithm(algo)}" if algo is not None else ""
         raise ValueError(
-            f"Timesteps must be between {MIN_TRAINING_TIMESTEPS} and {MAX_TRAINING_TIMESTEPS}."
+            f"Timesteps{algo_label} must be between {min_steps} and {MAX_TRAINING_TIMESTEPS}."
         )
     return timesteps
 
@@ -108,23 +172,140 @@ def resolve_model_save_path(
     return candidate
 
 
-class LiveTrainingCallback(BaseCallback):
-    """
-    SB3 Callback that streams training progress and episode rewards in real time.
-    """
+def _is_thread_alive(thread: Optional[threading.Thread]) -> bool:
+    """Check thread liveness safely, supporting lightweight test doubles without is_alive()."""
+    return bool(thread is not None and hasattr(thread, "is_alive") and thread.is_alive())
 
-    def __init__(self, update_queue: queue.Queue, total_timesteps: int, verbose: int = 0):
+
+def _create_sibling_temp_path(target_path: Path, suffix: str = ".tmp.zip") -> Path:
+    """Allocate a unique temporary file path in the same directory as ``target_path``."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f".{target_path.stem}.",
+        suffix=suffix,
+    )
+    os.close(fd)
+    return Path(tmp_name)
+
+
+def _cleanup_paths(paths: List[Path]) -> None:
+    """Best-effort removal of temporary files created during staging."""
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Failed to remove temporary artifact: %s", path.name)
+
+
+def _stage_model_artifacts(model: Any, destinations: List[Path]) -> List[Tuple[Path, Path]]:
+    """Serialize ``model`` into sibling temporary files before modifying any final destination.
+
+    Runs outside the manager lock so expensive serialization never blocks HTTP callers.
+    Returns ``[(staged_tmp_path, final_destination), ...]``.
+    """
+    if not destinations:
+        return []
+    staged: List[Tuple[Path, Path]] = []
+    primary_tmp = _create_sibling_temp_path(destinations[0], suffix=".tmp.zip")
+    staged.append((primary_tmp, destinations[0]))
+    try:
+        model.save(str(primary_tmp))
+        for extra_dst in destinations[1:]:
+            extra_tmp = _create_sibling_temp_path(extra_dst, suffix=".tmp.zip")
+            staged.append((extra_tmp, extra_dst))
+            shutil.copyfile(str(primary_tmp), str(extra_tmp))
+        return staged
+    except Exception:
+        _cleanup_paths([tmp for tmp, _ in staged])
+        raise
+
+
+def _publish_staged_artifacts(staged: List[Tuple[Path, Path]]) -> None:
+    """Publish staged temporary artifacts with best-effort rollback on recoverable errors.
+
+    NOTE: Individual ``os.replace()`` calls with sibling backups recover cleanly from
+    runtime I/O, permission, or lock errors on subsequent destinations, but do NOT
+    provide multi-file OS power-loss/crash atomicity.
+    """
+    backups: List[Tuple[Path, bool, Optional[Path]]] = []
+    modified: List[Tuple[Path, bool, Optional[Path]]] = []
+    remaining_tmps: List[Path] = [tmp for tmp, _ in staged]
+
+    try:
+        # 1. Capture pre-existing checkpoint state for every destination before modifying any target.
+        for _, dst in staged:
+            if dst.exists():
+                bak = _create_sibling_temp_path(dst, suffix=".bak.zip")
+                shutil.copyfile(str(dst), str(bak))
+                backups.append((dst, True, bak))
+            else:
+                backups.append((dst, False, None))
+
+        # 2. Replace each destination from its staged sibling temp file.
+        for (tmp_path, dst), backup_entry in zip(staged, backups):
+            os.replace(str(tmp_path), str(dst))
+            remaining_tmps.remove(tmp_path)
+            modified.append(backup_entry)
+    except Exception as pub_exc:
+        _cleanup_paths(remaining_tmps)
+        rollback_errors: List[Exception] = []
+        preserved_backups: List[Path] = []
+        unused_backups: List[Path] = []
+
+        # Restore modified destinations in reverse order.
+        for dst, existed_before, bak_path in reversed(modified):
+            try:
+                if existed_before and bak_path is not None:
+                    os.replace(str(bak_path), str(dst))
+                elif not existed_before and dst.exists():
+                    dst.unlink()
+            except Exception as rb_exc:
+                rollback_errors.append(rb_exc)
+                logger.exception("Checkpoint rollback failed for %s", dst.name)
+                if bak_path is not None and bak_path.exists():
+                    preserved_backups.append(bak_path)
+
+        # Clean up backups belonging to unmodified destinations (never modified).
+        modified_dsts = {dst for dst, _, _ in modified}
+        for dst, _, bak_path in backups:
+            if dst not in modified_dsts and bak_path is not None:
+                unused_backups.append(bak_path)
+        _cleanup_paths(unused_backups)
+
+        if rollback_errors:
+            raise _PublicationRollbackError(type(pub_exc).__name__, preserved_backups) from pub_exc
+        raise _PublicationRecoveredError(type(pub_exc).__name__) from pub_exc
+
+    # All destinations published successfully; remove backup copies.
+    _cleanup_paths([bak for _, _, bak in backups if bak is not None])
+
+
+class LiveTrainingCallback(BaseCallback):
+    """SB3 callback that streams training progress and enforces cooperative cancellation."""
+
+    def __init__(
+        self,
+        update_queue: queue.Queue,
+        total_timesteps: int,
+        stop_event: Optional[threading.Event] = None,
+        run_id: Optional[int] = None,
+        verbose: int = 0,
+    ):
         super().__init__(verbose)
         self.update_queue = update_queue
         self.total_timesteps = total_timesteps
+        self.stop_event = stop_event
+        self.run_id = run_id
+        self.stopped_by_request = False
         self.last_emit_time = time.time()
         self.current_episode = 0
         self.episode_rewards = []
         self.current_ep_reward = 0.0
 
     def _on_step(self) -> bool:
-        # Check if stop requested
-        if hasattr(self.training_env, "stop_requested") and self.training_env.stop_requested:
+        if self.stop_event is not None and self.stop_event.is_set():
+            self.stopped_by_request = True
             return False
 
         # Accumulate reward
@@ -144,7 +325,7 @@ class LiveTrainingCallback(BaseCallback):
 
             progress_pct = round((self.num_timesteps / max(1, self.total_timesteps)) * 100, 1)
 
-            payload = {
+            payload: Dict[str, Any] = {
                 "type": "train_progress",
                 "timestep": self.num_timesteps,
                 "total_timesteps": self.total_timesteps,
@@ -155,8 +336,10 @@ class LiveTrainingCallback(BaseCallback):
                 "savings_pct": savings,
                 "delay_ms": delay,
                 "active_cores_count": len(active_cores),
-                "status": "TRAINING"
+                "status": "TRAINING",
             }
+            if self.run_id is not None:
+                payload["run_id"] = self.run_id
             self.update_queue.put(payload)
             self.current_ep_reward = 0.0
 
@@ -164,17 +347,278 @@ class LiveTrainingCallback(BaseCallback):
 
 
 class LiveTrainingManager:
-    """
-    Manages live interactive RL training sessions in a background thread.
+    """Thread-safe lifecycle manager for interactive background RL training sessions.
+
+    Lifecycle states:
+      - IDLE: no active run and no live worker thread.
+      - RUNNING: training or temporary artifact staging is in progress (cancellable).
+      - STOPPING: cancellation accepted or worker winding down until thread exit.
+      - PUBLISHING: past the cancellation linearization point; replacing final checkpoints
+        (non-cancellable).
     """
 
     def __init__(self, models_dir: Optional[Path] = None):
-        self.active_thread: Optional[threading.Thread] = None
-        self.stop_flag = threading.Event()
+        self._lock = threading.Lock()
+        self._state: str = STATE_IDLE
+        self._run_counter: int = 0
+        self._active_run_id: Optional[int] = None
+        self._worker_thread: Optional[threading.Thread] = None
+        self.stop_flag: threading.Event = threading.Event()
         self.telemetry_queue: queue.Queue = queue.Queue()
-        self.is_training = False
-        self.model = None
+        self.model: Optional[Any] = None
         self.models_dir: Path = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
+
+    def _effective_state_locked(self) -> str:
+        """Compute observable state under ``self._lock`` without reporting IDLE while worker is alive."""
+        if self._state != STATE_IDLE:
+            return self._state
+        if _is_thread_alive(self._worker_thread):
+            return STATE_STOPPING
+        self._worker_thread = None
+        return STATE_IDLE
+
+    @property
+    def active_thread(self) -> Optional[threading.Thread]:
+        """Return the active or still-exiting worker thread, or None once physically terminated."""
+        with self._lock:
+            if self._worker_thread is None:
+                return None
+            if self._state == STATE_IDLE and not _is_thread_alive(self._worker_thread):
+                self._worker_thread = None
+                return None
+            return self._worker_thread
+
+    @property
+    def state(self) -> str:
+        """Return current observable lifecycle state: IDLE, RUNNING, STOPPING, or PUBLISHING."""
+        with self._lock:
+            return self._effective_state_locked()
+
+    @property
+    def is_training(self) -> bool:
+        """Return True while a training worker is active, publishing, or physically exiting."""
+        with self._lock:
+            return self._effective_state_locked() != STATE_IDLE
+
+    @property
+    def is_stopping(self) -> bool:
+        """Return True when cancellation has been requested or worker is winding down."""
+        with self._lock:
+            return self._effective_state_locked() == STATE_STOPPING
+
+    def _drain_telemetry_queue(self) -> None:
+        """Discard unconsumed telemetry events left over from prior completed/stopped runs."""
+        while True:
+            try:
+                self.telemetry_queue.get_nowait()
+            except queue.Empty:
+                return
+
+    def _build_env(self, topology_type: str) -> GreenNetworkEnv:
+        """Create a fresh training environment for the validated topology."""
+        return GreenNetworkEnv(topology_type=topology_type, max_steps_per_episode=120, training_mode=True)
+
+    def _build_model(self, algo: str, env: Any, lr: float) -> Any:
+        """Instantiate an SB3 PPO or DQN model using shared configuration constants."""
+        if algo == "PPO":
+            policy_kwargs = dict(net_arch=dict(pi=[128, 128], vf=[128, 128]))
+            return PPO(
+                "MlpPolicy",
+                env,
+                learning_rate=lr,
+                n_steps=PPO_N_STEPS,
+                batch_size=PPO_BATCH_SIZE,
+                n_epochs=PPO_N_EPOCHS,
+                policy_kwargs=policy_kwargs,
+                verbose=0,
+            )
+        return DQN(
+            "MlpPolicy",
+            env,
+            learning_rate=lr,
+            buffer_size=DQN_BUFFER_SIZE,
+            learning_starts=DQN_LEARNING_STARTS,
+            batch_size=DQN_BATCH_SIZE,
+            train_freq=DQN_TRAIN_FREQ,
+            gradient_steps=DQN_GRADIENT_STEPS,
+            verbose=0,
+        )
+
+    def _release_run_state(self, run_id: int, clear_thread: bool = False) -> None:
+        """Release run ownership only if ``run_id`` still owns the active slot.
+
+        By default retains ``_worker_thread`` so ``_effective_state_locked`` observes
+        physical thread termination before reporting IDLE or permitting a restart.
+        Pass ``clear_thread=True`` only when ``Thread.start()`` failed before launch.
+        """
+        with self._lock:
+            if self._active_run_id == run_id:
+                self._state = STATE_IDLE
+                self._active_run_id = None
+                if clear_thread:
+                    self._worker_thread = None
+
+    def _resolve_destinations(self, algo: str, topology_type: str) -> List[Path]:
+        """Resolve all validated checkpoint output paths for ``(algo, topology_type)``.
+
+        Only PPO on fattree_k4 updates the legacy ``ppo_green_agent.zip`` default alias;
+        DQN never writes to or overwrites a PPO artifact.
+        """
+        primary_path = resolve_model_save_path(algo, topology_type, models_dir=self.models_dir)
+        destinations = [primary_path]
+        if algo == "PPO" and topology_type == "fattree_k4":
+            default_k4_path = (self.models_dir / "ppo_green_agent.zip").resolve(strict=False)
+            if not default_k4_path.is_relative_to(self.models_dir) or default_k4_path.parent != self.models_dir:
+                raise ValueError("Default model path escapes trusted models directory.")
+            destinations.append(default_k4_path)
+        return destinations
+
+    def _enter_publishing_if_not_cancelled(self, run_id: int, run_stop_event: threading.Event) -> bool:
+        """Linearization point between cancellation and final checkpoint publication.
+
+        Atomically transitions ``RUNNING -> PUBLISHING`` under ``self._lock`` iff this run
+        still owns the active slot and no cancellation was accepted. Once in ``PUBLISHING``,
+        subsequent ``stop_training()`` calls are rejected as non-cancellable.
+        """
+        with self._lock:
+            if self._active_run_id != run_id or self._state != STATE_RUNNING or run_stop_event.is_set():
+                return False
+            self._state = STATE_PUBLISHING
+            return True
+
+    def _run_training_worker(
+        self,
+        run_id: int,
+        run_stop_event: threading.Event,
+        algo: str,
+        timesteps: int,
+        lr: float,
+        topology_type: str,
+        destinations: List[Path],
+    ) -> None:
+        """Execute one isolated training run with linearized cancellation and safe rollback."""
+        env: Optional[Any] = None
+        staged_artifacts: List[Tuple[Path, Path]] = []
+        try:
+            if run_stop_event.is_set():
+                self.telemetry_queue.put({
+                    "type": "train_stopped",
+                    "run_id": run_id,
+                    "status": "CANCELLED",
+                    "message": "Eğitim başlamadan önce iptal edildi; mevcut model dosyaları korundu.",
+                })
+                return
+
+            env = self._build_env(topology_type)
+            callback = LiveTrainingCallback(
+                self.telemetry_queue,
+                total_timesteps=timesteps,
+                stop_event=run_stop_event,
+                run_id=run_id,
+            )
+            # Keep candidate model local to worker until all checkpoint publications succeed.
+            candidate_model = self._build_model(algo, env, lr)
+
+            self.telemetry_queue.put({
+                "type": "train_start",
+                "run_id": run_id,
+                "algo": algo,
+                "topology": topology_type,
+                "total_timesteps": timesteps,
+                "message": f"{algo} ({topology_type}) Ajan Eğitimi Başlatıldı...",
+            })
+
+            candidate_model.learn(total_timesteps=timesteps, callback=callback)
+
+            if run_stop_event.is_set() or callback.stopped_by_request:
+                self.telemetry_queue.put({
+                    "type": "train_stopped",
+                    "run_id": run_id,
+                    "status": "CANCELLED",
+                    "message": "Eğitim kullanıcı isteğiyle durduruldu; mevcut model dosyaları korundu.",
+                })
+                return
+
+            # Stage all temporary artifacts outside self._lock while run remains cancellable.
+            staged_artifacts = _stage_model_artifacts(candidate_model, destinations)
+
+            # Linearization point: commit to PUBLISHING or honor accepted cancellation.
+            if not self._enter_publishing_if_not_cancelled(run_id, run_stop_event):
+                _cleanup_paths([tmp for tmp, _ in staged_artifacts])
+                staged_artifacts = []
+                self.telemetry_queue.put({
+                    "type": "train_stopped",
+                    "run_id": run_id,
+                    "status": "CANCELLED",
+                    "message": "Eğitim yayın öncesinde iptal edildi; mevcut model dosyaları korundu.",
+                })
+                return
+
+            _publish_staged_artifacts(staged_artifacts)
+            staged_artifacts = []
+
+            # Publish in-memory model reference only after every checkpoint destination succeeded.
+            with self._lock:
+                if self._active_run_id == run_id:
+                    self.model = candidate_model
+
+            self.telemetry_queue.put({
+                "type": "train_complete",
+                "run_id": run_id,
+                "status": "COMPLETED",
+                "message": f"Model başarıyla eğitildi ve models/{destinations[0].name} dosyasına kaydedildi!",
+            })
+        except _PublicationRollbackError as rb_err:
+            logger.error(
+                "Training publication and rollback failed (run_id=%d, cause=%s, backups=%d)",
+                run_id,
+                rb_err.cause_name,
+                len(rb_err.preserved_backups),
+            )
+            self.telemetry_queue.put({
+                "type": "train_error",
+                "run_id": run_id,
+                "status": "ERROR",
+                "rollback_succeeded": False,
+                "backups_preserved": len(rb_err.preserved_backups),
+                "error": (
+                    f"Checkpoint publication failed ({rb_err.cause_name}) and rollback failed; "
+                    "backup artifacts preserved."
+                ),
+            })
+        except _PublicationRecoveredError as rec_err:
+            logger.error(
+                "Training publication failed; previous checkpoints restored (run_id=%d, cause=%s)",
+                run_id,
+                rec_err.cause_name,
+            )
+            self.telemetry_queue.put({
+                "type": "train_error",
+                "run_id": run_id,
+                "status": "ERROR",
+                "rollback_succeeded": True,
+                "error": (
+                    f"Checkpoint publication failed ({rec_err.cause_name}); "
+                    "previous checkpoints restored."
+                ),
+            })
+        except Exception as exc:
+            logger.exception("Live training worker failed (run_id=%d)", run_id)
+            self.telemetry_queue.put({
+                "type": "train_error",
+                "run_id": run_id,
+                "status": "ERROR",
+                "error": f"Training failed ({type(exc).__name__}).",
+            })
+        finally:
+            if staged_artifacts:
+                _cleanup_paths([tmp for tmp, _ in staged_artifacts])
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:
+                    logger.warning("Failed to close training environment cleanly (run_id=%d)", run_id)
+            self._release_run_state(run_id)
 
     def start_training(
         self,
@@ -183,90 +627,112 @@ class LiveTrainingManager:
         lr: float = 3e-4,
         topology_type: str = "fattree_k4",
     ) -> Dict[str, Any]:
-        # Validate all inputs and output path containment before spawning any worker thread.
+        """Validate inputs and atomically reserve and launch a single background worker."""
+        # Validate all inputs and output path containment before acquiring lock or mutating state.
         valid_algo = validate_algorithm(algo)
-        valid_timesteps = validate_timesteps(timesteps)
+        valid_timesteps = validate_timesteps(timesteps, algo=valid_algo)
         valid_lr = validate_learning_rate(lr)
         valid_topology = validate_topology(topology_type)
-        model_save_path = resolve_model_save_path(valid_algo, valid_topology, models_dir=self.models_dir)
-        default_k4_path = (self.models_dir / "ppo_green_agent.zip").resolve(strict=False)
-        if not default_k4_path.is_relative_to(self.models_dir):
-            raise ValueError("Default model path escapes trusted models directory.")
+        destinations = self._resolve_destinations(valid_algo, valid_topology)
 
-        if self.is_training:
-            return {"status": "error", "message": "Eğitim zaten devam ediyor."}
+        with self._lock:
+            current_state = self._effective_state_locked()
+            if current_state == STATE_STOPPING:
+                return {
+                    "status": "error",
+                    "state": current_state,
+                    "message": "Önceki eğitim durduruluyor, lütfen tamamlanmasını bekleyin.",
+                }
+            if current_state == STATE_PUBLISHING:
+                return {
+                    "status": "error",
+                    "state": current_state,
+                    "message": "Önceki eğitim modeli yayınlanıyor, lütfen tamamlanmasını bekleyin.",
+                }
+            if current_state != STATE_IDLE:
+                return {
+                    "status": "error",
+                    "state": current_state,
+                    "message": "Eğitim zaten devam ediyor.",
+                }
 
-        self.stop_flag.clear()
-        self.is_training = True
+            self._run_counter += 1
+            run_id = self._run_counter
+            run_stop_event = threading.Event()
+            # Clear unconsumed stale events from prior runs before publishing events for run_id.
+            self._drain_telemetry_queue()
 
-        def _train_worker():
-            try:
-                env = GreenNetworkEnv(topology_type=valid_topology, max_steps_per_episode=120, training_mode=True)
-                callback = LiveTrainingCallback(self.telemetry_queue, total_timesteps=valid_timesteps)
+            def _train_worker() -> None:
+                self._run_training_worker(
+                    run_id=run_id,
+                    run_stop_event=run_stop_event,
+                    algo=valid_algo,
+                    timesteps=valid_timesteps,
+                    lr=valid_lr,
+                    topology_type=valid_topology,
+                    destinations=destinations,
+                )
 
-                policy_kwargs = dict(net_arch=dict(pi=[128, 128], vf=[128, 128]))
-                if valid_algo == "PPO":
-                    self.model = PPO(
-                        "MlpPolicy",
-                        env,
-                        learning_rate=valid_lr,
-                        n_steps=128,
-                        batch_size=32,
-                        n_epochs=5,
-                        policy_kwargs=policy_kwargs,
-                        verbose=0
-                    )
-                else:
-                    self.model = DQN(
-                        "MlpPolicy",
-                        env,
-                        learning_rate=valid_lr,
-                        buffer_size=5000,
-                        learning_starts=200,
-                        batch_size=32,
-                        verbose=0
-                    )
+            worker = threading.Thread(target=_train_worker, daemon=True)
+            self._state = STATE_RUNNING
+            self._active_run_id = run_id
+            self.stop_flag = run_stop_event
+            self._worker_thread = worker
 
-                self.telemetry_queue.put({
-                    "type": "train_start",
-                    "algo": valid_algo,
-                    "topology": valid_topology,
-                    "total_timesteps": valid_timesteps,
-                    "message": f"{valid_algo} ({valid_topology}) Ajan Eğitimi Başlatıldı..."
-                })
+        try:
+            worker.start()
+        except Exception:
+            self._release_run_state(run_id, clear_thread=True)
+            raise
 
-                self.model.learn(total_timesteps=valid_timesteps, callback=callback)
+        return {
+            "status": "ok",
+            "state": STATE_RUNNING,
+            "run_id": run_id,
+            "message": f"{valid_algo} eğitimi başlatıldı.",
+        }
 
-                # Save topology-specific and default model strictly inside models_dir.
-                model_save_path.parent.mkdir(parents=True, exist_ok=True)
-                self.model.save(str(model_save_path))
-                if valid_topology == "fattree_k4":
-                    self.model.save(str(default_k4_path))
-
-                self.telemetry_queue.put({
-                    "type": "train_complete",
-                    "status": "COMPLETED",
-                    "message": f"Model başarıyla eğitildi ve models/{model_save_path.name} dosyasına kaydedildi!"
-                })
-            except Exception as e:
-                self.telemetry_queue.put({
-                    "type": "train_error",
-                    "status": "ERROR",
-                    "error": str(e)
-                })
-            finally:
-                self.is_training = False
-
-        self.active_thread = threading.Thread(target=_train_worker, daemon=True)
-        self.active_thread.start()
-        return {"status": "ok", "message": f"{valid_algo} eğitimi başlatıldı."}
-
-    def stop_training(self):
-        if self.is_training:
+    def stop_training(self) -> Dict[str, Any]:
+        """Request cooperative cancellation without blocking or prematurely reporting termination."""
+        with self._lock:
+            current_state = self._effective_state_locked()
+            if current_state == STATE_IDLE:
+                return {
+                    "status": "error",
+                    "state": STATE_IDLE,
+                    "terminated": True,
+                    "cancellable": False,
+                    "message": "Aktif bir eğitim bulunmuyor.",
+                }
+            if current_state == STATE_PUBLISHING:
+                return {
+                    "status": "error",
+                    "state": STATE_PUBLISHING,
+                    "terminated": False,
+                    "cancellable": False,
+                    "run_id": self._active_run_id,
+                    "message": "Eğitim tamamlandı ve model yayınlanıyor; bu aşamada iptal edilemez.",
+                }
+            if current_state == STATE_STOPPING:
+                self.stop_flag.set()
+                return {
+                    "status": "ok",
+                    "state": STATE_STOPPING,
+                    "terminated": False,
+                    "cancellable": True,
+                    "run_id": self._active_run_id,
+                    "message": "Eğitim durdurma isteği zaten işleniyor.",
+                }
+            self._state = STATE_STOPPING
             self.stop_flag.set()
-            self.is_training = False
-            return {"status": "ok", "message": "Eğitim durduruldu."}
-        return {"status": "error", "message": "Aktif bir eğitim bulunmuyor."}
+            return {
+                "status": "ok",
+                "state": STATE_STOPPING,
+                "terminated": False,
+                "cancellable": True,
+                "run_id": self._active_run_id,
+                "message": "Eğitim durdurma isteği iletildi; çalışan iş parçacığının sonlanması bekleniyor.",
+            }
 
 
 class LiveHeadToHeadArena:

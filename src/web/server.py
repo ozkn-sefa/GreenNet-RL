@@ -14,7 +14,7 @@ from typing import Dict, Any, Optional
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 import uvicorn
 
 from src.env.green_network_env import GreenNetworkEnv
@@ -485,6 +485,11 @@ class TrainRequest(BaseModel):
         if value is None:
             return None
         return validate_topology(value)
+
+    @model_validator(mode="after")
+    def _validate_algorithm_timesteps(self) -> "TrainRequest":
+        validate_timesteps(self.timesteps, algo=self.algo)
+        return self
 
 
 @app.post("/api/train/start")
