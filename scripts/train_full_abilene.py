@@ -38,6 +38,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.env.green_network_env import GreenNetworkEnv
 from src.data.abilene_loader import AbileneDataLoader, RealTrafficSource, AbileneMissingDataError
 from src.agents.baselines import OSPFBaselineAgent
+from src.agents.rl_agent import (
+    _atomic_write_json,
+    build_checkpoint_metadata,
+    checkpoint_metadata_path,
+    load_checkpoint_metadata,
+    validate_checkpoint_compatibility,
+)
 from src.metrics import EpisodeMetricsAccumulator, energy_savings_percent, format_metric
 
 
@@ -331,7 +338,18 @@ def run_full_training(
     if resume and latest_ckpt is not None:
         ckpt_path, ckpt_step = latest_ckpt
         print(f"\n[+] RESUMING FROM CHECKPOINT: {ckpt_path} (Completed {ckpt_step:,} steps)")
+        ckpt_meta = load_checkpoint_metadata(ckpt_path, required=False)
+        if ckpt_meta is not None:
+            validate_checkpoint_compatibility(
+                ckpt_meta,
+                env=train_env,
+                expected_algo="PPO",
+                expected_gamma=0.99,
+                check_reward_cfg=True,
+            )
         model = PPO.load(ckpt_path, env=train_env, device=target_device)
+        if model.observation_space != train_env.observation_space or model.action_space != train_env.action_space:
+            raise ValueError("Resumed checkpoint spaces do not match training environment spaces.")
         remaining_steps = max(0, total_timesteps - ckpt_step)
         print(f"[*] Remaining Timesteps to Train: {remaining_steps:,}")
     else:
@@ -397,9 +415,22 @@ def run_full_training(
         model.learn(total_timesteps=remaining_steps, callback=callback, reset_num_timesteps=(not resume))
     training_time_sec = time.perf_counter() - start_time
 
-    # 5. Save Final Model
+    # 5. Save Final Model + sidecar metadata
     final_model_path = os.path.join(output_dir, "final_model.zip")
     model.save(final_model_path)
+    _atomic_write_json(
+        checkpoint_metadata_path(final_model_path),
+        build_checkpoint_metadata(
+            algo="PPO",
+            env=train_env,
+            gamma=float(model.gamma),
+            policy_origin="pure_ppo",
+            use_vec_normalize=False,
+            norm_obs=False,
+            norm_reward=False,
+            num_timesteps=int(model.num_timesteps),
+        ),
+    )
     print(f"\n[+] Final trained model saved to: {final_model_path}")
 
     # 6. Safety-First Best Checkpoint Selection (exclude undefined savings from ranking)

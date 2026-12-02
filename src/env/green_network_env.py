@@ -111,15 +111,26 @@ class GreenNetworkEnv(gym.Env):
         super().__init__()
 
         self.reward_scale = float(reward_scale)  # uniform scaling of the step reward (value-function conditioning)
+        if not np.isfinite(self.reward_scale) or self.reward_scale <= 0.0:
+            raise ValueError(f"reward_scale must be finite and positive, got {reward_scale!r}.")
         self.k = k
         self.topology_type = topology_type
         self.green_mode = str(green_mode).lower()
         self.min_dwell_steps = int(min_dwell_steps)
         self.steps_in_action = 0
         self.link_capacity_mbps = float(link_capacity_mbps) if link_capacity_mbps is not None else None
-        self.energy_weight = energy_weight
-        self.delay_weight = delay_weight
-        self.loss_weight = loss_weight
+        for w_name, w_val in (
+            ("energy_weight", energy_weight),
+            ("delay_weight", delay_weight),
+            ("loss_weight", loss_weight),
+            ("override_penalty_weight", override_penalty_weight),
+        ):
+            fv = float(w_val)
+            if not np.isfinite(fv) or fv < 0.0:
+                raise ValueError(f"{w_name} must be finite and non-negative, got {w_val!r}.")
+        self.energy_weight = float(energy_weight)
+        self.delay_weight = float(delay_weight)
+        self.loss_weight = float(loss_weight)
         self.congestion_threshold = congestion_threshold
         if isinstance(max_steps_per_episode, bool) or not isinstance(max_steps_per_episode, int) or max_steps_per_episode < 1:
             raise ValueError(f"max_steps_per_episode must be a positive integer, got {max_steps_per_episode!r}")
@@ -134,7 +145,14 @@ class GreenNetworkEnv(gym.Env):
         self.sla_loss_rate = float(sla_loss_rate)
         self.reward_cfg = dict(DEFAULT_REWARD_CFG)
         if reward_cfg:
-            self.reward_cfg.update(reward_cfg)
+            unknown_keys = set(reward_cfg.keys()) - set(DEFAULT_REWARD_CFG.keys())
+            if unknown_keys:
+                raise ValueError(f"Unknown reward_cfg keys: {sorted(unknown_keys)}.")
+            for k_cfg, v_cfg in reward_cfg.items():
+                fv_cfg = float(v_cfg)
+                if not np.isfinite(fv_cfg) or fv_cfg < 0.0:
+                    raise ValueError(f"reward_cfg['{k_cfg}'] must be finite and non-negative, got {v_cfg!r}.")
+                self.reward_cfg[k_cfg] = fv_cfg
         self.use_safety_filter = use_safety_filter
         self.safe_util_limit = safe_util_limit
         self.safety_headroom = safety_headroom

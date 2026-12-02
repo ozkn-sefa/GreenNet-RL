@@ -96,9 +96,9 @@ class SimulationEngine:
             try:
                 self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", model_path=k6_model)
             except Exception:
-                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
+                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
         else:
-            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
+            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
 
         self.ospf_agent = OSPFBaselineAgent(env=self.env)
         self.heuristic_agent = StaticHeuristicAgent(env=self.env)
@@ -107,7 +107,10 @@ class SimulationEngine:
         self.prev_active_cores = set(self.last_info.get("active_cores", []))
 
     def reload_agent(self):
-        self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
+        try:
+            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
+        except Exception:
+            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
         self.ospf_agent = OSPFBaselineAgent(env=self.env)
         self.heuristic_agent = StaticHeuristicAgent(env=self.env)
 
@@ -140,9 +143,9 @@ class SimulationEngine:
                 try:
                     self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", model_path=abilene_model)
                 except Exception:
-                    self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
+                    self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
             else:
-                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
+                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
 
             self.ospf_agent = OSPFBaselineAgent(env=self.env)
             self.heuristic_agent = StaticHeuristicAgent(env=self.env)
@@ -336,6 +339,11 @@ class SimulationEngine:
         payload["ai_speech"] = ai_speech
         payload["topology_type"] = getattr(self.env, "topology_type", "fattree_k4")
         payload["is_link_level"] = getattr(self.env, "is_link_level", False)
+        if self.rl_agent is not None and hasattr(self.rl_agent, "get_policy_info"):
+            policy_info = self.rl_agent.get_policy_info()
+            payload["active_policy_type"] = policy_info["active_policy_type"]
+            payload["fallback_active"] = policy_info["fallback_active"]
+            payload["fallback_reason"] = policy_info["fallback_reason"]
 
         sleeping_links = set()
         if getattr(self.env, "is_link_level", False):
@@ -383,7 +391,14 @@ sim_engine = SimulationEngine()
 training_manager = LiveTrainingManager()
 arena = LiveHeadToHeadArena()
 if os.path.exists("models/ppo_green_agent.zip"):
-    arena.load_rl_agent("models/ppo_green_agent.zip")
+    try:
+        arena.load_rl_agent("models/ppo_green_agent.zip")
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(
+            "[WARNING] Failed to preload default arena checkpoint 'models/ppo_green_agent.zip': "
+            f"{exc}. Arena RL agent remains unloaded (no silent fallback)."
+        )
+        arena.rl_agent = None
 
 
 @app.get("/")

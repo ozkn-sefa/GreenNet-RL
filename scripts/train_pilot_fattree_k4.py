@@ -380,7 +380,6 @@ def train_pilot(
             "VecNormalize(norm_reward=True, clip_reward=inf) veya bağımsız clipping'den birini seçiniz."
         )
 
-    np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -400,6 +399,8 @@ def train_pilot(
         use_dynamic_headroom=use_dynamic_headroom,
         override_penalty_weight=override_penalty_weight,
     )
+    raw_env.action_space.seed(seed)
+    raw_env.reset(seed=seed)
     monitored_env = Monitor(raw_env)
     train_env = DummyVecEnv([lambda: monitored_env])
     if norm_reward:
