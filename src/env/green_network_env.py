@@ -116,6 +116,8 @@ class GreenNetworkEnv(gym.Env):
         self.delay_weight = delay_weight
         self.loss_weight = loss_weight
         self.congestion_threshold = congestion_threshold
+        if isinstance(max_steps_per_episode, bool) or not isinstance(max_steps_per_episode, int) or max_steps_per_episode < 1:
+            raise ValueError(f"max_steps_per_episode must be a positive integer, got {max_steps_per_episode!r}")
         self.max_steps_per_episode = max_steps_per_episode
         self.training_mode = training_mode
         self.step_duration_s = float(step_duration_s)  # 120 steps = 24 h diurnal cycle -> 720 s/step
@@ -132,6 +134,8 @@ class GreenNetworkEnv(gym.Env):
 
         # Real traffic integration
         self.traffic_source = str(traffic_source).lower()
+        if self.traffic_source not in {"synthetic", "real"}:
+            raise ValueError(f"Unsupported traffic_source '{traffic_source}'. Expected 'synthetic' or 'real'.")
         self.real_traffic_loader = real_traffic_loader
         self.real_traffic_split = str(real_traffic_split).lower()
         self.real_traffic_loop = bool(real_traffic_loop)
@@ -525,7 +529,7 @@ class GreenNetworkEnv(gym.Env):
         return int(best), True
 
     def _init_real_traffic_source(self, split: Optional[str] = None, start_step: int = 0):
-        """Initializes or rebinds RealTrafficSource for Abilene data."""
+        """Initializes or rebinds RealTrafficSource for Abilene data with strict continuity."""
         if self.real_traffic_loader is None:
             from src.data.abilene_loader import AbileneDataLoader
             self.real_traffic_loader = AbileneDataLoader()
@@ -537,13 +541,73 @@ class GreenNetworkEnv(gym.Env):
             topology_type=self.topology_type,
             start_step=start_step,
             loop=self.real_traffic_loop,
+            strict_continuity=True,
         )
+
+    def _select_real_episode_start(self, options: Dict[str, Any]) -> int:
+        """Selects and validates a real-traffic episode starting index within the active split.
+
+        - Explicit ``options["step"]``: validated against split bounds and continuity.
+        - Explicit ``options["window_index"]``: selects deterministic non-overlapping evaluation window.
+        - ``training_mode=True``: samples uniformly from all valid contiguous episode starts using ``self.np_random``.
+        - ``training_mode=False``: deterministically selects the first valid contiguous window start.
+        """
+        assert self.real_source is not None
+        has_step = "step" in options and options["step"] is not None
+        has_window_idx = "window_index" in options and options["window_index"] is not None
+        if has_step and has_window_idx:
+            raise ValueError("Specify at most one of 'step' or 'window_index' in reset options.")
+
+        loader = self.real_source.loader
+        split = self.real_traffic_split
+        episode_len = self.max_steps_per_episode
+        delta_min = self.real_source.expected_delta_min
+
+        if has_step:
+            explicit_step = options["step"]
+            start_step, _ = loader.validate_split_window(
+                split=split,
+                start_step=explicit_step,
+                window_length=episode_len,
+                expected_delta_min=delta_min,
+                require_contiguous=True,
+            )
+            return start_step
+
+        if has_window_idx:
+            win_idx = options["window_index"]
+            if isinstance(win_idx, bool) or not isinstance(win_idx, int):
+                raise ValueError(f"window_index must be an integer, got {win_idx!r}")
+            eval_starts = loader.get_evaluation_window_starts(
+                split=split,
+                window_length=episode_len,
+                expected_delta_min=delta_min,
+                require_contiguous=True,
+            )
+            if win_idx < 0 or win_idx >= len(eval_starts):
+                raise IndexError(
+                    f"window_index {win_idx} out of range for split '{split}' "
+                    f"(available deterministic windows: {len(eval_starts)})."
+                )
+            return eval_starts[win_idx]
+
+        valid_starts = loader.get_valid_window_starts(
+            split=split,
+            window_length=episode_len,
+            expected_delta_min=delta_min,
+            require_contiguous=True,
+        )
+        if self.training_mode:
+            choice_idx = int(self.np_random.integers(0, len(valid_starts)))
+            return valid_starts[choice_idx]
+        return valid_starts[0]
 
     # ------------------------------------------------------------------ reset
     def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
         options (all optional): intensity (float), profile (str), burst (bool),
-        traffic_source ('synthetic'|'real'), split ('train'|'val'|'test'), step (int),
+        traffic_source ('synthetic'|'real'), split ('train'|'val'|'test'),
+        step (int), window_index (int),
         failures (list of {"link": (u, v), "start": int, "end": int|None}).
         """
         super().reset(seed=seed)
@@ -555,15 +619,19 @@ class GreenNetworkEnv(gym.Env):
         self._prev_step_demands_total = None
 
         if "traffic_source" in options:
-            self.traffic_source = str(options["traffic_source"]).lower()
+            requested_source = str(options["traffic_source"]).lower()
+            if requested_source not in {"synthetic", "real"}:
+                raise ValueError(f"Unsupported traffic_source '{options['traffic_source']}'. Expected 'synthetic' or 'real'.")
+            self.traffic_source = requested_source
         if "split" in options:
             self.real_traffic_split = str(options["split"]).lower()
 
         if self.traffic_source == "real":
-            # Strictly use real traffic data
-            start_step = int(options.get("step", 0))
-            self._init_real_traffic_source(split=self.real_traffic_split, start_step=start_step)
-            self.real_source.reset(start_step=start_step)
+            # Strictly use real traffic data with validated split boundaries and continuity
+            if self.real_source is None or self.real_source.split != self.real_traffic_split:
+                self._init_real_traffic_source(split=self.real_traffic_split, start_step=0)
+            start_step = self._select_real_episode_start(options)
+            self.real_source.reset(start_step=start_step, window_length=self.max_steps_per_episode)
         else:
             if self.training_mode:
                 # Randomize traffic intensity and profiles so the RL agent experiences light, medium, heavy & burst loads:
@@ -631,6 +699,10 @@ class GreenNetworkEnv(gym.Env):
         }
         if self.traffic_source == "real":
             info["real_split"] = self.real_traffic_split
+            if self.real_source is not None:
+                info["real_window_start"] = self.real_source.window_start
+                info["real_window_end"] = self.real_source.window_end
+                info["real_sampling_interval_s"] = self.real_source.expected_delta_min * 60
         return obs, info
 
     # ------------------------------------------------------------------- step
@@ -969,6 +1041,10 @@ class GreenNetworkEnv(gym.Env):
                 "real_timestamp": real_info.get("timestamp", ""),
                 "real_flow_count": real_info.get("flow_count", 0),
                 "real_split": self.real_traffic_split,
+                "real_step_index": real_info.get("step_index"),
+                "real_unit": real_info.get("unit", ""),
+                "real_granularity": real_info.get("granularity", ""),
+                "real_sampling_interval_s": real_info.get("sampling_interval_s", 300),
             })
 
         return obs, reward, terminated, truncated, info

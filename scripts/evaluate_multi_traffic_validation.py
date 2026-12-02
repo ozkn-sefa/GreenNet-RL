@@ -17,7 +17,30 @@ from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, Thresh
 from stable_baselines3 import PPO
 
 
+def create_validation_env(
+    loader: AbileneDataLoader,
+    link_capacity_mbps: float,
+    episode_steps: int,
+) -> GreenNetworkEnv:
+    """Create a real-traffic validation environment sized for ``episode_steps``."""
+    return GreenNetworkEnv(
+        topology_type="abilene",
+        link_capacity_mbps=link_capacity_mbps,
+        max_steps_per_episode=int(episode_steps),
+        training_mode=False,
+        traffic_source="real",
+        real_traffic_loader=loader,
+        real_traffic_split="val",
+        real_traffic_loop=False,
+    )
+
+
 def evaluate_window(env, agent, steps=200, start_step=0):
+    if env.max_steps_per_episode < int(steps):
+        raise ValueError(
+            f"Environment max_steps_per_episode ({env.max_steps_per_episode}) is smaller "
+            f"than requested evaluation window length ({steps})."
+        )
     obs, info = env.reset(options={"step": start_step})
     total_energy_kwh = 0.0
     sla_violations = 0
@@ -112,13 +135,10 @@ def main():
             full_report[cap_key][win_name] = {}
             print(f"\n [>] Scenario: {win_name} (Steps {win['start_step']}..{win['start_step']+win['steps']}):")
 
-            env = GreenNetworkEnv(
-                topology_type="abilene",
+            env = create_validation_env(
+                loader=loader,
                 link_capacity_mbps=cap,
-                traffic_source="real",
-                real_traffic_loader=loader,
-                real_traffic_split="val",
-                real_traffic_loop=False,
+                episode_steps=win["steps"],
             )
 
             # Measure OSPF baseline first for energy reference
