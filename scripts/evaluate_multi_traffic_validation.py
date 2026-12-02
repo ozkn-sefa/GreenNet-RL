@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.env.green_network_env import GreenNetworkEnv
 from src.data.abilene_loader import AbileneDataLoader
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
+from src.metrics import EpisodeMetricsAccumulator, energy_savings_percent, format_metric
 from stable_baselines3 import PPO
 
 
@@ -42,13 +43,11 @@ def evaluate_window(env, agent, steps=200, start_step=0):
             f"than requested evaluation window length ({steps})."
         )
     obs, info = env.reset(options={"step": start_step})
-    total_energy_kwh = 0.0
-    sla_violations = 0
-    delays = []
-    losses = []
-    powers = []
-    toggles = 0
-    step_count = 0
+    ci_kg_per_kwh = float(env.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+    accumulator = EpisodeMetricsAccumulator(
+        step_duration_s=env.step_duration_s,
+        carbon_intensity_kg_per_kwh=ci_kg_per_kwh,
+    )
 
     for _ in range(steps):
         if hasattr(agent, "predict"):
@@ -63,33 +62,39 @@ def evaluate_window(env, agent, steps=200, start_step=0):
             action = 7
 
         obs, r, term, trunc, s_info = env.step(action)
-        step_count += 1
-
-        power_w = float(s_info.get("total_power_w", 0.0))
-        powers.append(power_w)
-        step_kwh = (power_w * env.step_duration_s) / (3600.0 * 1000.0)
-        total_energy_kwh += step_kwh
-
-        avg_delay = float(s_info.get("avg_delay_ms", 0.0))
-        loss_rate = float(s_info.get("packet_loss_rate", 0.0))
-        delays.append(avg_delay)
-        losses.append(loss_rate)
-
-        if avg_delay > env.sla_delay_ms or loss_rate > env.sla_loss_rate:
-            sla_violations += 1
+        accumulator.record_step(
+            power_w=float(s_info.get("total_power_w", 0.0)),
+            transition_energy_j=float(s_info.get("transition_energy_j", 0.0)),
+            offered_mbps=float(s_info.get("offered_mbps", s_info.get("total_demand_mbps", 0.0))),
+            delivered_mbps=float(s_info.get("delivered_mbps_raw", s_info.get("delivered_mbps", 0.0))),
+            dropped_mbps=float(s_info.get("lost_mbps", 0.0)),
+            flow_delays_ms=env.last_flow_delays,
+            flow_weights_mbps=env.last_flow_weights,
+            step_avg_delay_ms=float(s_info.get("avg_delay_ms", 0.0)),
+            sla_violation=bool(s_info.get("sla_violation", False)),
+            congested_links=int(s_info.get("congested_links_count", 0)),
+            reward=float(r),
+            duration_s=float(s_info.get("step_duration_s", env.step_duration_s)),
+        )
 
         if term or trunc:
             break
 
-    delays_a = np.array(delays, dtype=float)
+    unified = accumulator.summarize()
+    sla_pct = round(unified["sla_violation_rate"] * 100.0, 2) if unified["sla_violation_rate"] is not None else None
     return {
-        "steps": step_count,
-        "mean_power_w": round(float(np.mean(powers)), 1),
-        "total_energy_kwh": round(total_energy_kwh, 4),
-        "sla_violation_percent": round((sla_violations / step_count) * 100.0, 2),
-        "avg_delay_ms": round(float(np.mean(delays_a)), 2),
-        "p95_delay_ms": round(float(np.percentile(delays_a, 95)), 2),
-        "mean_packet_loss_rate": round(float(np.mean(losses)), 5),
+        "steps": unified["steps"],
+        "step_duration_s": unified["step_duration_s"],
+        "mean_power_w": round(unified["mean_power_w"], 1) if unified["mean_power_w"] is not None else None,
+        "steady_state_energy_kwh": round(unified["steady_state_energy_kwh"], 6),
+        "transition_energy_kwh": round(unified["transition_energy_kwh"], 6),
+        "total_energy_kwh": round(unified["total_energy_kwh"], 6),
+        "sla_violation_percent": sla_pct,
+        "avg_delay_ms": round(unified["weighted_mean_delay_ms"], 2) if unified["weighted_mean_delay_ms"] is not None else None,
+        "p95_delay_ms": round(unified["p95_delay_ms"], 2) if unified["p95_delay_ms"] is not None else None,
+        "p99_delay_ms": round(unified["p99_delay_ms"], 2) if unified["p99_delay_ms"] is not None else None,
+        "mean_packet_loss_rate": round(unified["packet_loss_rate"], 5) if unified["packet_loss_rate"] is not None else None,
+        "carbon_emitted_kg": round(unified["carbon_emitted_kg"], 6),
         "switch_toggles": int(env.episode_switch_toggles),
     }
 
@@ -151,11 +156,19 @@ def main():
                 else:
                     res = evaluate_window(env, agent_obj, steps=win["steps"], start_step=win["start_step"])
 
-                savings = ((ref_energy - res["total_energy_kwh"]) / ref_energy * 100.0) if ref_energy > 0 else 0.0
-                res["energy_savings_percent"] = round(savings, 2)
+                savings = energy_savings_percent(ref_energy, res["total_energy_kwh"])
+                res["energy_savings_percent"] = round(savings, 2) if savings is not None else None
                 full_report[cap_key][win_name][agent_name] = res
 
-                print(f"     {agent_name:<20}: Power={res['mean_power_w']}W | Savings={savings:5.1f}% | SLA Viol={res['sla_violation_percent']:5.1f}% | Loss={res['mean_packet_loss_rate']*100:6.2f}% | p95 Delay={res['p95_delay_ms']}ms | Toggles={res['switch_toggles']}")
+                loss_pct = (res["mean_packet_loss_rate"] * 100.0) if res["mean_packet_loss_rate"] is not None else None
+                print(
+                    f"     {agent_name:<20}: Power={format_metric(res['mean_power_w'], '.1f', 'W')} | "
+                    f"Savings={format_metric(savings, '5.1f', '%')} | "
+                    f"SLA Viol={format_metric(res['sla_violation_percent'], '5.1f', '%')} | "
+                    f"Loss={format_metric(loss_pct, '6.2f', '%')} | "
+                    f"p95 Delay={format_metric(res['p95_delay_ms'], '.2f', 'ms')} | "
+                    f"Toggles={res['switch_toggles']}"
+                )
 
     output_path = "results/multi_traffic_validation_results.json"
     os.makedirs(os.path.dirname(output_path), exist_ok=True)

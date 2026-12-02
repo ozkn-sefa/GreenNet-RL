@@ -12,6 +12,7 @@ import numpy as np
 from typing import Dict, Any, List
 
 from src.env.green_network_env import GreenNetworkEnv
+from src.metrics import EpisodeMetricsAccumulator, energy_savings_percent, format_metric
 
 
 class SafeLinkLevelHeuristic:
@@ -77,15 +78,12 @@ def run_window_eval(
     if heuristic:
         heuristic.reset()
 
-    powers = []
-    delays = []
-    p95_delays = []
-    p99_delays = []
-    losses = []
+    ci_kg_per_kwh = float(env.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+    accumulator = EpisodeMetricsAccumulator(
+        step_duration_s=env.step_duration_s,
+        carbon_intensity_kg_per_kwh=ci_kg_per_kwh,
+    )
     max_utils = []
-    sla_violations = 0
-    port_toggles = 0
-    port_wakeups = 0
     actions_taken = []
     overrides_count = 0
     last_demand = 0.0
@@ -99,40 +97,49 @@ def run_window_eval(
             raise ValueError(f"Unknown policy {policy_name}")
 
         obs, reward, term, trunc, s_info = env.step(act)
-        
-        powers.append(s_info["total_power_w"])
-        delays.append(s_info["avg_delay_ms"])
-        p95_delays.append(s_info.get("p95_delay_ms", s_info["avg_delay_ms"]))
-        p99_delays.append(s_info.get("p99_delay_ms", s_info["avg_delay_ms"]))
-        losses.append(s_info["packet_loss_rate"])
+        accumulator.record_step(
+            power_w=float(s_info["total_power_w"]),
+            transition_energy_j=float(s_info.get("transition_energy_j", 0.0)),
+            offered_mbps=float(s_info.get("offered_mbps", s_info.get("total_demand_mbps", 0.0))),
+            delivered_mbps=float(s_info.get("delivered_mbps_raw", s_info.get("delivered_mbps", 0.0))),
+            dropped_mbps=float(s_info.get("lost_mbps", 0.0)),
+            flow_delays_ms=env.last_flow_delays,
+            flow_weights_mbps=env.last_flow_weights,
+            step_avg_delay_ms=float(s_info["avg_delay_ms"]),
+            sla_violation=bool(s_info.get("sla_violation", False)),
+            congested_links=int(s_info.get("congested_links_count", 0)),
+            reward=float(reward),
+            duration_s=float(s_info.get("step_duration_s", env.step_duration_s)),
+        )
         max_utils.append(s_info["max_utilization"])
         actions_taken.append(act)
-        
-        if s_info.get("safe_action_overridden", False):
+
+        if s_info.get("action_overridden", False):
             overrides_count += 1
-            
-        if s_info["avg_delay_ms"] > env.sla_delay_ms or s_info["packet_loss_rate"] > 1e-4:
-            sla_violations += 1
 
-        port_toggles += s_info.get("episode_switch_toggles", 0)
         last_demand = s_info.get("total_demand_mbps", 0.0)
+        if term or trunc:
+            break
 
-    # Total accumulated energy across window
-    total_energy_kwh = env.power_model.total_energy_kwh
-    mean_power_w = float(np.mean(powers))
+    unified = accumulator.summarize()
+    sla_pct = round(unified["sla_violation_rate"] * 100.0, 2) if unified["sla_violation_rate"] is not None else None
 
     return {
         "policy": policy_name,
-        "steps": num_steps,
-        "mean_power_w": round(mean_power_w, 2),
-        "total_energy_kwh": round(total_energy_kwh, 6),
-        "mean_delay_ms": round(float(np.mean(delays)), 3),
-        "p95_delay_ms": round(float(np.mean(p95_delays)), 3),
-        "p99_delay_ms": round(float(np.mean(p99_delays)), 3),
-        "max_utilization": round(float(np.max(max_utils)), 4),
-        "mean_packet_loss_percent": round(float(np.mean(losses) * 100.0), 5),
-        "sla_violations": int(sla_violations),
-        "sla_violation_rate_percent": round(float(sla_violations / num_steps * 100.0), 2),
+        "steps": unified["steps"],
+        "step_duration_s": unified["step_duration_s"],
+        "mean_power_w": unified["mean_power_w"],
+        "steady_state_energy_kwh": round(unified["steady_state_energy_kwh"], 6),
+        "transition_energy_kwh": round(unified["transition_energy_kwh"], 6),
+        "total_energy_kwh": round(unified["total_energy_kwh"], 6),
+        "mean_delay_ms": unified["weighted_mean_delay_ms"],
+        "p95_delay_ms": unified["p95_delay_ms"],
+        "p99_delay_ms": unified["p99_delay_ms"],
+        "max_utilization": round(float(np.max(max_utils)), 4) if max_utils else None,
+        "mean_packet_loss_percent": unified["packet_loss_percent"],
+        "sla_violations": unified["sla_violations"],
+        "sla_violation_rate_percent": sla_pct,
+        "carbon_emitted_kg": round(unified["carbon_emitted_kg"], 6),
         "overrides_count": int(overrides_count),
         "action_distribution": {int(a): actions_taken.count(a) for a in set(actions_taken)},
     }
@@ -181,28 +188,43 @@ def evaluate_all_windows():
         ospf_res = run_window_eval(env, w["start_step"], w["steps"], "OSPF")
         heur_res = run_window_eval(env, w["start_step"], w["steps"], "Link_Level_Heuristic", heuristic)
 
-        # Savings calculation
-        energy_saving = 0.0
-        if ospf_res["total_energy_kwh"] > 0:
-            energy_saving = (1.0 - (heur_res["total_energy_kwh"] / ospf_res["total_energy_kwh"])) * 100.0
+        # Signed savings via shared helper (preserves None on zero baseline)
+        energy_saving = energy_savings_percent(ospf_res["total_energy_kwh"], heur_res["total_energy_kwh"])
 
         w_summary = {
             "window_info": w,
             "ospf": ospf_res,
             "heuristic": heur_res,
-            "energy_saving_percent": round(energy_saving, 2),
+            "energy_saving_percent": round(energy_saving, 2) if energy_saving is not None else None,
         }
         results["windows"][w_name] = w_summary
 
         print(f"{'Metric':<28} | {'OSPF (Baseline)':<18} | {'Link-Level Heuristic':<20} | {'Change / Difference'}")
         print("-" * 85)
-        print(f"{'Mean Power (W)':<28} | {ospf_res['mean_power_w']:<18.2f} | {heur_res['mean_power_w']:<20.2f} | -{ospf_res['mean_power_w'] - heur_res['mean_power_w']:.2f} W ({energy_saving:.2f}% saving)")
-        print(f"{'Total Energy (kWh)':<28} | {ospf_res['total_energy_kwh']:<18.6f} | {heur_res['total_energy_kwh']:<20.6f} | {energy_saving:.2f}% saving")
-        print(f"{'Mean Delay (ms)':<28} | {ospf_res['mean_delay_ms']:<18.3f} | {heur_res['mean_delay_ms']:<20.3f} | +{heur_res['mean_delay_ms'] - ospf_res['mean_delay_ms']:.3f} ms")
-        print(f"{'p95 Delay (ms)':<28} | {ospf_res['p95_delay_ms']:<18.3f} | {heur_res['p95_delay_ms']:<20.3f} | +{heur_res['p95_delay_ms'] - ospf_res['p95_delay_ms']:.3f} ms")
-        print(f"{'Max Link Utilization':<28} | {ospf_res['max_utilization']*100:<17.2f}% | {heur_res['max_utilization']*100:<19.2f}% | < 60% (Safe)")
-        print(f"{'Packet Loss Rate':<28} | {ospf_res['mean_packet_loss_percent']:<18.4f}% | {heur_res['mean_packet_loss_percent']:<20.4f}% | 0.000% (No Loss)")
-        print(f"{'SLA Violations':<28} | {ospf_res['sla_violations']:<18} | {heur_res['sla_violations']:<20} | 0 Violations")
+        power_diff = (
+            ospf_res["mean_power_w"] - heur_res["mean_power_w"]
+            if ospf_res["mean_power_w"] is not None and heur_res["mean_power_w"] is not None
+            else None
+        )
+        delay_diff = (
+            heur_res["mean_delay_ms"] - ospf_res["mean_delay_ms"]
+            if ospf_res["mean_delay_ms"] is not None and heur_res["mean_delay_ms"] is not None
+            else None
+        )
+        p95_diff = (
+            heur_res["p95_delay_ms"] - ospf_res["p95_delay_ms"]
+            if ospf_res["p95_delay_ms"] is not None and heur_res["p95_delay_ms"] is not None
+            else None
+        )
+        ospf_util_pct = ospf_res["max_utilization"] * 100.0 if ospf_res["max_utilization"] is not None else None
+        heur_util_pct = heur_res["max_utilization"] * 100.0 if heur_res["max_utilization"] is not None else None
+        print(f"{'Mean Power (W)':<28} | {format_metric(ospf_res['mean_power_w'], '<18.2f')} | {format_metric(heur_res['mean_power_w'], '<20.2f')} | {format_metric(power_diff, '.2f', ' W')} ({format_metric(energy_saving, '.2f', '%')} saving)")
+        print(f"{'Total Energy (kWh)':<28} | {format_metric(ospf_res['total_energy_kwh'], '<18.6f')} | {format_metric(heur_res['total_energy_kwh'], '<20.6f')} | {format_metric(energy_saving, '.2f', '%')} saving")
+        print(f"{'Mean Delay (ms)':<28} | {format_metric(ospf_res['mean_delay_ms'], '<18.3f')} | {format_metric(heur_res['mean_delay_ms'], '<20.3f')} | {format_metric(delay_diff, '+.3f', ' ms')}")
+        print(f"{'p95 Delay (ms)':<28} | {format_metric(ospf_res['p95_delay_ms'], '<18.3f')} | {format_metric(heur_res['p95_delay_ms'], '<20.3f')} | {format_metric(p95_diff, '+.3f', ' ms')}")
+        print(f"{'Max Link Utilization':<28} | {format_metric(ospf_util_pct, '<17.2f', '%')} | {format_metric(heur_util_pct, '<19.2f', '%')} | < 60% (Safe)")
+        print(f"{'Packet Loss Rate':<28} | {format_metric(ospf_res['mean_packet_loss_percent'], '<18.4f', '%')} | {format_metric(heur_res['mean_packet_loss_percent'], '<20.4f', '%')} | Traffic-Weighted")
+        print(f"{'SLA Violations':<28} | {ospf_res['sla_violations']:<18} | {heur_res['sla_violations']:<20} | Actual Count")
         print(f"{'Actions Distribution':<28} | {str(ospf_res['action_distribution']):<18} | {str(heur_res['action_distribution']):<20} | Safe Action Mix")
 
     os.makedirs("results", exist_ok=True)

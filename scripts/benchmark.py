@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.evaluate import run_full_benchmark
+from src.metrics import format_metric
 
 
 def main():
@@ -41,11 +42,14 @@ def main():
     for agent_name, stats in results.items():
         rows.append({
             "Yontem / Algoritma": agent_name,
-            "Ort. Guc (Watt)": stats["mean_power_w"],
-            "Enerji Tasarrufu (%)": f"{stats['mean_savings_percent']}%",
-            "Ort. Gecikme (ms)": stats["mean_delay_ms"],
-            "Maks. Gecikme (ms)": stats["max_delay_ms"],
-            "Paket Kaybi (%)": f"{stats['mean_packet_loss_percent']}%",
+            "Ort. Guc (Watt)": format_metric(stats["mean_power_w"], ".2f"),
+            "Toplam Enerji (kWh)": format_metric(stats["total_energy_kwh"], ".6f"),
+            "Enerji Tasarrufu (%)": format_metric(stats.get("energy_savings_percent"), ".2f", "%"),
+            "Karbon (kg CO2)": format_metric(stats.get("carbon_emitted_kg"), ".6f"),
+            "Ort. Gecikme (ms)": format_metric(stats["mean_delay_ms"], ".3f"),
+            "P95 Gecikme (ms)": format_metric(stats.get("p95_delay_ms"), ".3f"),
+            "Maks. Gecikme (ms)": format_metric(stats["max_delay_ms"], ".3f"),
+            "Paket Kaybi (%)": format_metric(stats["mean_packet_loss_percent"], ".4f", "%"),
             "Darbogaz Olaylari": stats["total_congested_events"],
             "Kumulatif Odul": stats["cumulative_reward"]
         })

@@ -7,11 +7,19 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 import networkx as nx
-from typing import Dict, List, Tuple, Any, Optional, Iterable, FrozenSet
+from typing import Dict, List, Tuple, Any, Optional, Iterable, FrozenSet, Sequence
 
 from src.network.topology import FatTreeTopology, TopologyFactory
 from src.network.power_model import NetworkPowerModel, SwitchPowerProfile, joules_to_kwh
 from src.network.traffic import TrafficGenerator, FlowDemand
+from src.metrics import (
+    ABILENE_REAL_STEP_DURATION_S,
+    SYNTHETIC_DEFAULT_STEP_DURATION_S,
+    energy_savings_percent as compute_energy_savings_percent,
+    validate_duration_s,
+    watts_to_joules,
+    weighted_percentile as metrics_weighted_percentile,
+)
 
 # Training episodes draw traffic seeds from [0, TRAIN_SEED_LIMIT); evaluation scripts must use
 # seeds >= TRAIN_SEED_LIMIT so train/test traffic realizations never overlap.
@@ -25,16 +33,13 @@ DEFAULT_REWARD_CFG: Dict[str, float] = {
 
 
 def weighted_percentile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
-    """Traffic-weighted percentile (q in [0, 100]) using the lower-cumulative definition."""
-    values = np.asarray(values, dtype=float)
-    weights = np.asarray(weights, dtype=float)
-    if values.size == 0 or weights.sum() <= 0:
-        return 0.0
-    order = np.argsort(values)
-    v, w = values[order], weights[order]
-    cum = np.cumsum(w) / w.sum()
-    idx = int(np.searchsorted(cum, q / 100.0, side="left"))
-    return float(v[min(idx, len(v) - 1)])
+    """Traffic-weighted percentile (q in [0, 100]) using the unified metrics definition.
+
+    Returns 0.0 when no positive-weight samples exist to preserve legacy callers;
+    prefer ``src.metrics.weighted_percentile`` when missing samples must remain ``None``.
+    """
+    result = metrics_weighted_percentile(values, weights, q)
+    return 0.0 if result is None else result
 
 
 class GreenNetworkEnv(gym.Env):
@@ -86,7 +91,7 @@ class GreenNetworkEnv(gym.Env):
         congestion_threshold: float = 0.85,
         max_steps_per_episode: int = 150,
         training_mode: bool = False,
-        step_duration_s: float = 720.0,
+        step_duration_s: Optional[float] = None,
         sla_delay_ms: Optional[float] = None,
         sla_loss_rate: float = 0.01,
         reward_cfg: Optional[Dict[str, float]] = None,
@@ -120,7 +125,12 @@ class GreenNetworkEnv(gym.Env):
             raise ValueError(f"max_steps_per_episode must be a positive integer, got {max_steps_per_episode!r}")
         self.max_steps_per_episode = max_steps_per_episode
         self.training_mode = training_mode
-        self.step_duration_s = float(step_duration_s)  # 120 steps = 24 h diurnal cycle -> 720 s/step
+        self._step_duration_explicit = step_duration_s is not None
+        self.step_duration_s = (
+            validate_duration_s(step_duration_s)
+            if step_duration_s is not None
+            else SYNTHETIC_DEFAULT_STEP_DURATION_S
+        )
         self.sla_loss_rate = float(sla_loss_rate)
         self.reward_cfg = dict(DEFAULT_REWARD_CFG)
         if reward_cfg:
@@ -142,6 +152,7 @@ class GreenNetworkEnv(gym.Env):
         self.real_source: Optional[Any] = None
         if self.traffic_source == "real" or self.real_traffic_loader is not None:
             self._init_real_traffic_source()
+        self._sync_and_validate_step_duration()
 
         # Initialize network components via TopologyFactory
         if topology_type and topology_type != "fattree_k4":
@@ -263,6 +274,8 @@ class GreenNetworkEnv(gym.Env):
 
         # Episode accumulators / metrics
         self.episode_energy_j = 0.0
+        self.episode_steady_state_energy_j = 0.0
+        self.episode_transition_energy_j = 0.0
         self.episode_switch_toggles = 0
         self.episode_action_changes = 0
         self.last_flow_delays: np.ndarray = np.zeros(0)
@@ -394,17 +407,21 @@ class GreenNetworkEnv(gym.Env):
         fwd = {l: (min(1.0, cap / loads[l]) if loads[l] > 0 else 1.0) for l in self.links}
         hop_delay = {l: self._prop_delay_ms[l] + self._queue_delay_ms(utils[l]) for l in self.links}
 
-        delays, weights = [], []
+        delays, weights, flow_nodes = [], [], []
         lost = dropped_unroutable
         for d, edges, mbps in routed:
             frac = 1.0
             delay = 0.0
+            nodes_on_path: set = set()
             for e in edges:
                 frac = min(frac, fwd[e])  # the path bottleneck limits delivery
                 delay += hop_delay[e]
+                nodes_on_path.add(e[0])
+                nodes_on_path.add(e[1])
             lost += mbps * (1.0 - frac)
             delays.append(delay)
             weights.append(mbps * frac)
+            flow_nodes.append(frozenset(nodes_on_path))
 
         delays_a = np.array(delays, dtype=float)
         weights_a = np.array(weights, dtype=float)
@@ -425,6 +442,7 @@ class GreenNetworkEnv(gym.Env):
             "p99_delay_ms": weighted_percentile(delays_a, weights_a, 99),
             "delay_samples": delays_a,
             "delay_weights": weights_a,
+            "flow_nodes": flow_nodes,
             "loss_rate": float(min(1.0, lost / total_demand)) if total_demand > 0 else 0.0,
             "lost_mbps": float(lost),
             "delivered_mbps": float(max(0.0, total_demand - lost)),
@@ -528,6 +546,21 @@ class GreenNetworkEnv(gym.Env):
             best = max(allowed, key=lambda a: (len(self.core_actions[a]), a))
         return int(best), True
 
+    def _sync_and_validate_step_duration(self) -> None:
+        """Align and validate ``step_duration_s`` against active traffic sampling metadata."""
+        if self.traffic_source == "real" and self.real_source is not None:
+            expected_s = float(self.real_source.expected_delta_min * 60.0)
+            if self._step_duration_explicit:
+                if abs(self.step_duration_s - expected_s) > 1e-6:
+                    raise ValueError(
+                        f"Explicit step_duration_s ({self.step_duration_s} s) does not match "
+                        f"real traffic sampling interval ({expected_s} s)."
+                    )
+            else:
+                self.step_duration_s = expected_s
+        elif not self._step_duration_explicit:
+            self.step_duration_s = SYNTHETIC_DEFAULT_STEP_DURATION_S
+
     def _init_real_traffic_source(self, split: Optional[str] = None, start_step: int = 0):
         """Initializes or rebinds RealTrafficSource for Abilene data with strict continuity."""
         if self.real_traffic_loader is None:
@@ -630,9 +663,11 @@ class GreenNetworkEnv(gym.Env):
             # Strictly use real traffic data with validated split boundaries and continuity
             if self.real_source is None or self.real_source.split != self.real_traffic_split:
                 self._init_real_traffic_source(split=self.real_traffic_split, start_step=0)
+            self._sync_and_validate_step_duration()
             start_step = self._select_real_episode_start(options)
             self.real_source.reset(start_step=start_step, window_length=self.max_steps_per_episode)
         else:
+            self._sync_and_validate_step_duration()
             if self.training_mode:
                 # Randomize traffic intensity and profiles so the RL agent experiences light, medium, heavy & burst loads:
                 intensity = float(self.np_random.uniform(0.35, 2.7))
@@ -678,6 +713,8 @@ class GreenNetworkEnv(gym.Env):
         self.waking_cores = []
         self.power_model.reset_energy_counter()
         self.episode_energy_j = 0.0
+        self.episode_steady_state_energy_j = 0.0
+        self.episode_transition_energy_j = 0.0
         self.episode_switch_toggles = 0
         self.episode_action_changes = 0
 
@@ -706,7 +743,11 @@ class GreenNetworkEnv(gym.Env):
         return obs, info
 
     # ------------------------------------------------------------------- step
-    def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+    def step(
+        self,
+        action: int,
+        external_demands: Optional[Sequence[FlowDemand]] = None,
+    ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self.current_step += 1
         requested_action = int(action)
         overridden = False
@@ -743,7 +784,20 @@ class GreenNetworkEnv(gym.Env):
             link_states[(u, v)] = bool(u_active and v_active and (u, v) not in failed and (u, v) not in sleep_now)
 
         # 3. Generate Step Traffic
-        if self.traffic_source == "real":
+        if external_demands is not None:
+            demands = [
+                FlowDemand(
+                    flow_id=d.flow_id,
+                    src=d.src,
+                    dst=d.dst,
+                    demand_mbps=float(d.demand_mbps),
+                    duration_steps=int(d.duration_steps),
+                    is_burst=bool(d.is_burst),
+                )
+                for d in external_demands
+            ]
+            real_info = {"traffic_source": self.traffic_source}
+        elif self.traffic_source == "real":
             if self.real_source is None:
                 self._init_real_traffic_source()
             demands = self.real_source.get_step_demands()
@@ -808,7 +862,28 @@ class GreenNetworkEnv(gym.Env):
                 float(waking_fraction * self.power_model.profile.wakeup_sync_delay_ms * (0.4 + 0.8 * min(1.5, max_utilization))),
                 3,
             )
-        avg_delay_ms = base_avg_delay_ms + wakeup_delay_ms
+        # Apply transient wake-up sync delay ONLY to routed flows traversing waking core switches.
+        # Unaffected intra-edge / intra-pod / warm-core flows retain their exact path delay.
+        waking_set = set(self.waking_cores)
+        if wakeup_delay_ms > 0.0 and self.last_flow_delays.size > 0 and waking_set:
+            affected_mask = np.array(
+                [bool(nodes & waking_set) for nodes in res["flow_nodes"]],
+                dtype=bool,
+            )
+            if np.any(affected_mask):
+                self.last_flow_delays = np.where(
+                    affected_mask,
+                    self.last_flow_delays + wakeup_delay_ms,
+                    self.last_flow_delays,
+                )
+        if self.last_flow_weights.sum() > 0:
+            avg_delay_ms = float(np.average(self.last_flow_delays, weights=self.last_flow_weights))
+        elif self.last_flow_delays.size > 0:
+            avg_delay_ms = float(self.last_flow_delays.mean())
+        else:
+            avg_delay_ms = base_avg_delay_ms
+        step_p95_delay_ms = weighted_percentile(self.last_flow_delays, self.last_flow_weights, 95.0)
+        step_p99_delay_ms = weighted_percentile(self.last_flow_delays, self.last_flow_weights, 99.0)
 
         # 4d. Same-Step OSPF Baseline Evaluation (All Switches Active under identical traffic)
         if self.current_action == self.full_action:
@@ -841,8 +916,9 @@ class GreenNetworkEnv(gym.Env):
             switch_port_counts=self.switch_ports,
             link_utilizations=utils_for_power,
         )
-        net_sleep_savings_w = round(max(0.0, ospf_power_w - power_info["total_power_w"]), 2)
-        net_sleep_savings_pct = round((net_sleep_savings_w / ospf_power_w) * 100.0, 2) if ospf_power_w > 0 else 0.0
+        net_sleep_savings_w = round(ospf_power_w - power_info["total_power_w"], 2)
+        net_sleep_pct = compute_energy_savings_percent(ospf_power_w, power_info["total_power_w"])
+        net_sleep_savings_pct = round(net_sleep_pct, 2) if net_sleep_pct is not None else 0.0
         power_info["ospf_power_w"] = round(ospf_power_w, 2)
         power_info["net_sleep_savings_w"] = net_sleep_savings_w
         power_info["net_sleep_savings_percent"] = net_sleep_savings_pct
@@ -850,17 +926,21 @@ class GreenNetworkEnv(gym.Env):
         trans = self.power_model.transition_energy_j(
             self._prev_switch_states, self.switch_states, self._prev_link_states, link_states
         )
+        steady_state_energy_j = watts_to_joules(power_info["total_power_w"], self.step_duration_s)
+        transition_energy_j = float(trans["transition_energy_j"])
         step_energy_j = self.power_model.step_energy_j(
-            power_info["total_power_w"], self.step_duration_s, trans["transition_energy_j"]
+            power_info["total_power_w"], self.step_duration_s, transition_energy_j
         )
         carbon_metrics = self.power_model.calculate_carbon_metrics(
             total_power_w=power_info["total_power_w"],
             ospf_power_w=ospf_power_w,
             max_power_w=power_info["max_power_w"],
             duration_s=self.step_duration_s,
-            transition_j=trans["transition_energy_j"],
+            transition_j=transition_energy_j,
             step=self.current_step,
         )
+        self.episode_steady_state_energy_j += steady_state_energy_j
+        self.episode_transition_energy_j += transition_energy_j
         self.episode_energy_j += step_energy_j
         toggles = trans["switch_wakeups"] + trans["switch_sleeps"] + trans.get("port_wakeups", 0) + trans.get("port_sleeps", 0)
         self.episode_switch_toggles += toggles
@@ -983,14 +1063,23 @@ class GreenNetworkEnv(gym.Env):
         bl = res["bottleneck_link"]
         info.update({
             "traffic_source": self.traffic_source,
-            "p95_delay_ms": round(float(res["p95_delay_ms"]), 3),
-            "p99_delay_ms": round(float(res["p99_delay_ms"]), 3),
+            "step_duration_s": float(self.step_duration_s),
+            "p95_delay_ms": round(float(step_p95_delay_ms), 3),
+            "p99_delay_ms": round(float(step_p99_delay_ms), 3),
+            "offered_mbps": float(total_demand_mbps),
             "delivered_mbps": round(res["delivered_mbps"], 1),
+            "delivered_mbps_raw": float(res["delivered_mbps"]),
+            "lost_mbps": float(res["lost_mbps"]),
             "bottleneck_link": f"{bl[0]}->{bl[1]}" if bl else None,
+            "steady_state_energy_j": float(steady_state_energy_j),
+            "steady_state_energy_kwh": joules_to_kwh(steady_state_energy_j),
+            "transition_energy_j": transition_energy_j,
+            "transition_energy_kwh": joules_to_kwh(transition_energy_j),
             "step_energy_j": float(step_energy_j),
             "step_energy_kwh": joules_to_kwh(step_energy_j),
+            "episode_steady_state_energy_kwh": joules_to_kwh(self.episode_steady_state_energy_j),
+            "episode_transition_energy_kwh": joules_to_kwh(self.episode_transition_energy_j),
             "episode_energy_kwh": joules_to_kwh(self.episode_energy_j),
-            "transition_energy_j": float(trans["transition_energy_j"]),
             "switch_wakeups": int(trans["switch_wakeups"]),
             "switch_toggles": int(toggles),
             "port_wakeups": int(trans["port_wakeups"]),

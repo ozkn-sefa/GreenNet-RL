@@ -21,6 +21,13 @@ from stable_baselines3.common.callbacks import BaseCallback
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent
+from src.network.traffic import TrafficGenerator
+from src.metrics import (
+    DEFAULT_CARBON_INTENSITY_KG_PER_KWH,
+    carbon_savings_kg,
+    energy_savings_percent as compute_energy_savings_percent,
+    joules_to_kwh,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -738,65 +745,120 @@ class LiveTrainingManager:
 class LiveHeadToHeadArena:
     """
     Executes a side-by-side battle between OSPF (Classic) and RL Agent (Ours)
-    using identical random seeds and simultaneous traffic bursts.
+    using isolated environment states, identical immutable per-step demand snapshots,
+    and unified energy/carbon accounting over the configured ``step_duration_s``.
     """
 
-    def __init__(self, topology_type: str = "fattree_k4"):
+    def __init__(self, topology_type: str = "fattree_k4", step_duration_s: Optional[float] = None):
         self.topology_type = topology_type
-        self.env_ospf = GreenNetworkEnv(topology_type=topology_type, max_steps_per_episode=500)
-        self.env_rl = GreenNetworkEnv(topology_type=topology_type, max_steps_per_episode=500)
-        self.ospf_agent = OSPFBaselineAgent()
+        self.env_ospf = GreenNetworkEnv(
+            topology_type=topology_type,
+            max_steps_per_episode=500,
+            step_duration_s=step_duration_s,
+        )
+        self.env_rl = GreenNetworkEnv(
+            topology_type=topology_type,
+            max_steps_per_episode=500,
+            step_duration_s=step_duration_s,
+        )
+        self.ospf_agent = OSPFBaselineAgent(env=self.env_ospf)
         self.rl_agent = None
         self.step_idx = 0
+        self.episodes_completed = 0
         self.total_joules_ospf = 0.0
         self.total_joules_rl = 0.0
+        self.total_offered_mbit = 0.0
+        self._arena_traffic_gen: Optional[TrafficGenerator] = None
+        self._episode_rng: Optional[np.random.Generator] = None
+        self._episode_done: bool = False
+        self._seed: int = 101
         self.reset(seed=101)
 
     def load_rl_agent(self, model_path: Optional[str] = None):
         self.rl_agent = GreenRLAgent(env=self.env_rl, algo="PPO", model_path=model_path)
 
     def reset(self, seed: int = 101):
+        self._seed = int(seed)
         self.step_idx = 0
+        self.episodes_completed = 0
         self.total_joules_ospf = 0.0
         self.total_joules_rl = 0.0
-        self.obs_ospf, self.info_ospf = self.env_ospf.reset(seed=seed)
-        self.obs_rl, self.info_rl = self.env_rl.reset(seed=seed)
-        # Sync traffic generators to identical seeds
-        self.env_ospf.traffic_gen = self.env_rl.traffic_gen
+        self.total_offered_mbit = 0.0
+        self._episode_done = False
+        self._episode_rng = np.random.default_rng(self._seed)
+        self.obs_ospf, self.info_ospf = self.env_ospf.reset(seed=self._seed)
+        self.obs_rl, self.info_rl = self.env_rl.reset(seed=self._seed)
+        # Keep each environment's internal TrafficGenerator strictly isolated and drive both
+        # from a dedicated arena generator that produces immutable per-step demand snapshots.
+        self._arena_traffic_gen = TrafficGenerator(hosts=self.env_ospf.topology.hosts, seed=self._seed)
+
+    def _reset_environments_for_next_episode(self) -> None:
+        """Synchronously reset both environments to identical initial conditions without reseeding arena RNG."""
+        assert self._episode_rng is not None
+        next_env_seed = int(self._episode_rng.integers(0, 2**31 - 1))
+        self.obs_ospf, self.info_ospf = self.env_ospf.reset(seed=next_env_seed)
+        self.obs_rl, self.info_rl = self.env_rl.reset(seed=next_env_seed)
+        self._episode_done = False
 
     def step(self) -> Dict[str, Any]:
+        # Never step either environment past termination/truncation; synchronize both on episode boundary.
+        if self._episode_done:
+            self._reset_environments_for_next_episode()
+
         self.step_idx += 1
+        assert self._arena_traffic_gen is not None
+        demand_snapshot = tuple(self._arena_traffic_gen.generate_step_demands(active_flow_count=16))
 
-        # 1. OSPF Step
+        # 1. OSPF Step (receives an isolated copy of demand_snapshot)
         act_ospf = self.ospf_agent.predict(self.obs_ospf)
-        self.obs_ospf, r_ospf, _, _, self.info_ospf = self.env_ospf.step(act_ospf)
+        self.obs_ospf, r_ospf, term_ospf, trunc_ospf, self.info_ospf = self.env_ospf.step(
+            act_ospf, external_demands=demand_snapshot
+        )
 
-        # 2. RL Step
+        # 2. RL Step (receives an identical isolated copy of demand_snapshot)
         if self.rl_agent:
             act_rl = self.rl_agent.predict(self.obs_rl, deterministic=True)
         else:
             act_rl = 4  # default balanced
-        self.obs_rl, r_rl, _, _, self.info_rl = self.env_rl.step(act_rl)
+        self.obs_rl, r_rl, term_rl, trunc_rl, self.info_rl = self.env_rl.step(
+            act_rl, external_demands=demand_snapshot
+        )
 
-        # Accumulate Joules (Watts * 1 sec)
-        ospf_w = self.info_ospf["total_power_w"]
-        rl_w = self.info_rl["total_power_w"]
-        self.total_joules_ospf += ospf_w
-        self.total_joules_rl += rl_w
+        # Accumulate actual step energy in Joules (steady-state P * step_duration_s + transition_energy_j)
+        ospf_w = float(self.info_ospf["total_power_w"])
+        rl_w = float(self.info_rl["total_power_w"])
+        self.total_joules_ospf += float(self.info_ospf["step_energy_j"])
+        self.total_joules_rl += float(self.info_rl["step_energy_j"])
+        self.total_offered_mbit += float(self.info_rl.get("offered_mbps", 0.0)) * float(self.env_rl.step_duration_s)
 
-        joules_saved = max(0.0, self.total_joules_ospf - self.total_joules_rl)
-        percent_saved = max(0.0, ((ospf_w - rl_w) / max(1.0, ospf_w)) * 100.0)
+        episode_ended = bool(term_ospf or trunc_ospf or term_rl or trunc_rl)
+        if episode_ended:
+            self._episode_done = True
+            self.episodes_completed += 1
+
+        ospf_kwh = joules_to_kwh(self.total_joules_ospf)
+        rl_kwh = joules_to_kwh(self.total_joules_rl)
+        joules_saved = self.total_joules_ospf - self.total_joules_rl
+        energy_saved_pct = compute_energy_savings_percent(self.total_joules_ospf, self.total_joules_rl)
+        power_saved_pct = compute_energy_savings_percent(ospf_w, rl_w)
+        ci_kg_per_kwh = float(self.env_rl.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+        saved_carbon_kg = carbon_savings_kg(ospf_kwh, rl_kwh, ci_kg_per_kwh)
 
         return {
             "type": "battle_step",
             "step": self.step_idx,
+            "step_duration_s": float(self.env_rl.step_duration_s),
+            "episode_ended": episode_ended,
+            "episodes_completed": self.episodes_completed,
+            "total_offered_mbit": self.total_offered_mbit,
             "ospf": {
                 "power_w": ospf_w,
                 "delay_ms": self.info_ospf["avg_delay_ms"],
                 "active_cores": self.info_ospf["active_cores"],
                 "congested": self.info_ospf["congested_links_count"],
                 "packet_loss": self.info_ospf["packet_loss_percent"],
-                "total_joules": round(self.total_joules_ospf, 1)
+                "total_joules": round(self.total_joules_ospf, 1),
+                "total_energy_kwh": round(ospf_kwh, 6),
             },
             "rl": {
                 "power_w": rl_w,
@@ -804,12 +866,15 @@ class LiveHeadToHeadArena:
                 "active_cores": self.info_rl["active_cores"],
                 "congested": self.info_rl["congested_links_count"],
                 "packet_loss": self.info_rl["packet_loss_percent"],
-                "total_joules": round(self.total_joules_rl, 1)
+                "total_joules": round(self.total_joules_rl, 1),
+                "total_energy_kwh": round(rl_kwh, 6),
             },
             "comparison": {
                 "watts_saved": round(ospf_w - rl_w, 1),
-                "percent_saved": round(percent_saved, 2),
+                "percent_saved": round(power_saved_pct, 2) if power_saved_pct is not None else None,
+                "energy_savings_percent": round(energy_saved_pct, 2) if energy_saved_pct is not None else None,
                 "cumulative_joules_saved": round(joules_saved, 1),
-                "carbon_saved_grams": round(joules_saved * 0.00011, 2)  # g CO2
-            }
+                "carbon_saved_kg": round(saved_carbon_kg, 6),
+                "carbon_saved_grams": round(saved_carbon_kg * 1000.0, 2),
+            },
         }

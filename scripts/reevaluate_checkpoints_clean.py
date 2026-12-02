@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
+from src.metrics import EpisodeMetricsAccumulator
 
 VAL_REGIMES = [
     {"name": "Low", "intensity": 0.50, "profile": "diurnal", "burst": False, "seed": 60001, "steps": 50},
@@ -60,12 +61,12 @@ def evaluate_agent(
         "burst": regime["burst"],
     })
 
-    powers = []
-    delays = []
-    p95_delays = []
-    losses = []
+    ci_kg_per_kwh = float(env.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+    accumulator = EpisodeMetricsAccumulator(
+        step_duration_s=env.step_duration_s,
+        carbon_intensity_kg_per_kwh=ci_kg_per_kwh,
+    )
     utils = []
-    sla_violations = 0
     raw_actions = []
     applied_actions = []
     overrides = 0
@@ -91,32 +92,49 @@ def evaluate_agent(
         if s_info.get("action_overridden", applied_act != raw_act):
             overrides += 1
 
-        powers.append(s_info["total_power_w"])
-        delays.append(s_info["avg_delay_ms"])
-        p95_delays.append(s_info.get("p95_delay_ms", s_info["avg_delay_ms"]))
-        losses.append(s_info["packet_loss_rate"])
+        accumulator.record_step(
+            power_w=float(s_info["total_power_w"]),
+            transition_energy_j=float(s_info.get("transition_energy_j", 0.0)),
+            offered_mbps=float(s_info.get("offered_mbps", s_info.get("total_demand_mbps", 0.0))),
+            delivered_mbps=float(s_info.get("delivered_mbps_raw", s_info.get("delivered_mbps", 0.0))),
+            dropped_mbps=float(s_info.get("lost_mbps", 0.0)),
+            flow_delays_ms=env.last_flow_delays,
+            flow_weights_mbps=env.last_flow_weights,
+            step_avg_delay_ms=float(s_info["avg_delay_ms"]),
+            sla_violation=bool(s_info.get("sla_violation", False)),
+            congested_links=int(s_info.get("congested_links_count", 0)),
+            reward=float(reward),
+            duration_s=float(s_info.get("step_duration_s", env.step_duration_s)),
+        )
         utils.append(s_info["max_utilization"])
+        if term or trunc:
+            break
 
-        if s_info.get("sla_violation", False):
-            sla_violations += 1
-
-    total_kwh = env.power_model.total_energy_kwh
+    unified = accumulator.summarize()
+    executed_steps = unified["steps"]
     toggles = env.episode_switch_toggles
+    sla_pct = round(unified["sla_violation_rate"] * 100.0, 2) if unified["sla_violation_rate"] is not None else None
 
     return {
-        "mean_power_w": round(float(np.mean(powers)), 2),
-        "total_energy_kwh": round(float(total_kwh), 6),
-        "mean_delay_ms": round(float(np.mean(delays)), 3),
-        "p95_delay_ms": round(float(np.mean(p95_delays)), 3),
-        "mean_loss_percent": round(float(np.mean(losses) * 100.0), 4),
-        "max_utilization_percent": round(float(np.max(utils) * 100.0), 2),
-        "sla_violations": int(sla_violations),
-        "sla_violation_rate_percent": round(float(sla_violations / regime["steps"] * 100.0), 2),
+        "steps": executed_steps,
+        "step_duration_s": unified["step_duration_s"],
+        "mean_power_w": unified["mean_power_w"],
+        "steady_state_energy_kwh": round(unified["steady_state_energy_kwh"], 6),
+        "transition_energy_kwh": round(unified["transition_energy_kwh"], 6),
+        "total_energy_kwh": round(unified["total_energy_kwh"], 6),
+        "mean_delay_ms": unified["weighted_mean_delay_ms"],
+        "p95_delay_ms": unified["p95_delay_ms"],
+        "p99_delay_ms": unified["p99_delay_ms"],
+        "mean_loss_percent": unified["packet_loss_percent"],
+        "max_utilization_percent": round(float(np.max(utils) * 100.0), 2) if utils else None,
+        "sla_violations": unified["sla_violations"],
+        "sla_violation_rate_percent": sla_pct,
+        "carbon_emitted_kg": round(unified["carbon_emitted_kg"], 6),
         "switch_toggles": int(toggles),
         "raw_actions_distribution": {int(a): raw_actions.count(a) for a in set(raw_actions)},
         "applied_actions_distribution": {int(a): applied_actions.count(a) for a in set(applied_actions)},
         "override_count": int(overrides),
-        "override_rate_percent": round(float(overrides / regime["steps"] * 100.0), 2),
+        "override_rate_percent": round(float(overrides / executed_steps * 100.0), 2) if executed_steps > 0 else None,
     }
 
 

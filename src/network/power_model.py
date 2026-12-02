@@ -19,15 +19,15 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Optional, Tuple
 
-JOULES_PER_KWH = 3.6e6
-
-
-def joules_to_kwh(joules: float) -> float:
-    return float(joules) / JOULES_PER_KWH
-
-
-def watts_to_joules(power_w: float, duration_s: float) -> float:
-    return float(power_w) * float(duration_s)
+from src.metrics import (
+    DEFAULT_CARBON_INTENSITY_G_PER_KWH,
+    JOULES_PER_KWH,
+    carbon_emissions_kg,
+    carbon_savings_kg,
+    energy_savings_percent as compute_energy_savings_percent,
+    joules_to_kwh,
+    watts_to_joules,
+)
 
 
 class PortState(str, Enum):
@@ -165,9 +165,8 @@ class NetworkPowerModel:
             for s in switch_states
         )
 
-        energy_savings_percent = 0.0
-        if max_possible_power > 0:
-            energy_savings_percent = max(0.0, (1.0 - (total_switch_power / max_possible_power)) * 100.0)
+        energy_savings_pct = compute_energy_savings_percent(max_possible_power, total_switch_power)
+        energy_savings_percent = energy_savings_pct if energy_savings_pct is not None else 0.0
 
         return {
             "total_power_w": round(total_switch_power, 2),
@@ -281,21 +280,25 @@ class NetworkPowerModel:
         ospf_co2_g_hr = ospf_power_w * ci_g_per_wh
         max_co2_g_hr = max_power_w * ci_g_per_wh
 
-        # Prevented CO2 vs OSPF (active sleep savings) and vs Max (total EEE + sleep savings)
-        saved_vs_ospf_g_hr = max(0.0, ospf_co2_g_hr - current_co2_g_hr)
-        saved_vs_max_g_hr = max(0.0, max_co2_g_hr - current_co2_g_hr)
+        # Signed CO2 difference vs OSPF and vs Max (allows negative savings when transition spikes exceed baseline)
+        saved_vs_ospf_g_hr = ospf_co2_g_hr - current_co2_g_hr
+        saved_vs_max_g_hr = max_co2_g_hr - current_co2_g_hr
 
-        # Step energy in kWh -> exact grams of CO2 for this step
+        # Step energy in kWh -> exact kg and g of CO2 for this step (ci_kg_per_kwh = ci_g_per_kwh / 1000)
+        ci_kg_per_kwh = ci_g_per_kwh / 1000.0
         step_kwh = joules_to_kwh(watts_to_joules(total_power_w, duration_s) + transition_j)
         ospf_step_kwh = joules_to_kwh(watts_to_joules(ospf_power_w, duration_s))
-        step_emitted_g = step_kwh * ci_g_per_kwh
-        step_saved_vs_ospf_g = max(0.0, (ospf_step_kwh - step_kwh) * ci_g_per_kwh)
+        step_emitted_kg = carbon_emissions_kg(step_kwh, ci_kg_per_kwh)
+        step_saved_vs_ospf_kg = carbon_savings_kg(ospf_step_kwh, step_kwh, ci_kg_per_kwh)
+        step_emitted_g = step_emitted_kg * 1000.0
+        step_saved_vs_ospf_g = step_saved_vs_ospf_kg * 1000.0
 
         self.total_carbon_emitted_g += step_emitted_g
         self.total_carbon_saved_g += step_saved_vs_ospf_g
 
         return {
             "carbon_intensity_g_kwh": round(ci_g_per_kwh, 1),
+            "carbon_intensity_kg_kwh": round(ci_kg_per_kwh, 4),
             "carbon_emission_g_hr": round(current_co2_g_hr, 1),
             "ospf_carbon_g_hr": round(ospf_co2_g_hr, 1),
             "saved_carbon_vs_ospf_g_hr": round(saved_vs_ospf_g_hr, 1),
@@ -304,6 +307,8 @@ class NetworkPowerModel:
             "saved_carbon_total_daily_kg": round((saved_vs_max_g_hr * 24.0) / 1000.0, 2),
             "step_carbon_emitted_g": round(step_emitted_g, 3),
             "step_carbon_saved_g": round(step_saved_vs_ospf_g, 3),
+            "step_carbon_emitted_kg": round(step_emitted_kg, 6),
+            "step_carbon_saved_kg": round(step_saved_vs_ospf_kg, 6),
             "episode_carbon_emitted_g": round(self.total_carbon_emitted_g, 2),
             "episode_carbon_saved_g": round(self.total_carbon_saved_g, 2),
         }

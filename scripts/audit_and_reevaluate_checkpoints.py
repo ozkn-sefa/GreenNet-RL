@@ -17,7 +17,7 @@ import os
 import sys
 import numpy as np
 import torch
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from stable_baselines3 import PPO
 
@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
+from src.metrics import EpisodeMetricsAccumulator
 
 REGIMES = [
     {"name": "Low", "intensity": 0.50, "profile": "diurnal", "burst": False, "seed": 60001, "steps": 50, "type": "Controllable"},
@@ -66,16 +67,15 @@ def evaluate_agent_on_regime(
         "burst": regime["burst"],
     })
 
+    ci_kg_per_kwh = float(env.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+    accumulator = EpisodeMetricsAccumulator(
+        step_duration_s=env.step_duration_s,
+        carbon_intensity_kg_per_kwh=ci_kg_per_kwh,
+    )
     offered_loads = []
     carried_loads = []
     dropped_loads = []
-    powers = []
-    delays = []
-    p95_delays = []
-    p99_delays = []
-    losses = []
     max_utils = []
-    sla_violations = 0
     raw_actions = []
     applied_actions = []
     overrides = 0
@@ -94,7 +94,7 @@ def evaluate_agent_on_regime(
             raw_act = 7
 
         raw_actions.append(raw_act)
-        
+
         # In raw mode, safe filter is off; in filtered mode, safe filter runs
         obs, reward, term, trunc, s_info = env.step(raw_act)
 
@@ -104,37 +104,53 @@ def evaluate_agent_on_regime(
         if is_overridden:
             overrides += 1
 
-        dem = s_info["total_demand_mbps"]
-        deliv = s_info["delivered_mbps"]
+        dem = float(s_info.get("offered_mbps", s_info["total_demand_mbps"]))
+        deliv = float(s_info.get("delivered_mbps_raw", s_info["delivered_mbps"]))
+        dropped = float(s_info.get("lost_mbps", max(0.0, dem - deliv)))
         offered_loads.append(dem)
         carried_loads.append(deliv)
-        dropped_loads.append(max(0.0, dem - deliv))
-
-        powers.append(s_info["total_power_w"])
-        delays.append(s_info["avg_delay_ms"])
-        p95_delays.append(s_info.get("p95_delay_ms", s_info["avg_delay_ms"]))
-        p99_delays.append(s_info.get("p99_delay_ms", s_info["avg_delay_ms"]))
-        losses.append(s_info["packet_loss_rate"])
+        dropped_loads.append(dropped)
         max_utils.append(s_info["max_utilization"])
 
-        if s_info.get("sla_violation", False):
-            sla_violations += 1
+        accumulator.record_step(
+            power_w=float(s_info["total_power_w"]),
+            transition_energy_j=float(s_info.get("transition_energy_j", 0.0)),
+            offered_mbps=dem,
+            delivered_mbps=deliv,
+            dropped_mbps=dropped,
+            flow_delays_ms=env.last_flow_delays,
+            flow_weights_mbps=env.last_flow_weights,
+            step_avg_delay_ms=float(s_info["avg_delay_ms"]),
+            sla_violation=bool(s_info.get("sla_violation", False)),
+            congested_links=int(s_info.get("congested_links_count", 0)),
+            reward=float(reward),
+            duration_s=float(s_info.get("step_duration_s", env.step_duration_s)),
+        )
+        if term or trunc:
+            break
 
-    total_kwh = env.power_model.total_energy_kwh
+    unified = accumulator.summarize()
+    executed_steps = unified["steps"]
+    sla_pct = round(unified["sla_violation_rate"] * 100.0, 2) if unified["sla_violation_rate"] is not None else None
 
     return {
-        "mean_offered_mbps": round(float(np.mean(offered_loads)), 1),
-        "mean_carried_mbps": round(float(np.mean(carried_loads)), 1),
-        "mean_dropped_mbps": round(float(np.mean(dropped_loads)), 1),
-        "mean_power_w": round(float(np.mean(powers)), 2),
-        "total_energy_kwh": round(float(total_kwh), 6),
-        "mean_delay_ms": round(float(np.mean(delays)), 3),
-        "p95_delay_ms": round(float(np.mean(p95_delays)), 3),
-        "p99_delay_ms": round(float(np.mean(p99_delays)), 3),
-        "mean_loss_percent": round(float(np.mean(losses) * 100.0), 4),
-        "max_utilization_percent": round(float(np.max(max_utils) * 100.0), 2),
-        "sla_violations": int(sla_violations),
-        "sla_violation_rate_percent": round(float(sla_violations / regime["steps"] * 100.0), 2),
+        "steps": executed_steps,
+        "step_duration_s": unified["step_duration_s"],
+        "mean_offered_mbps": round(float(np.mean(offered_loads)), 1) if offered_loads else None,
+        "mean_carried_mbps": round(float(np.mean(carried_loads)), 1) if carried_loads else None,
+        "mean_dropped_mbps": round(float(np.mean(dropped_loads)), 1) if dropped_loads else None,
+        "mean_power_w": unified["mean_power_w"],
+        "steady_state_energy_kwh": round(unified["steady_state_energy_kwh"], 6),
+        "transition_energy_kwh": round(unified["transition_energy_kwh"], 6),
+        "total_energy_kwh": round(unified["total_energy_kwh"], 6),
+        "mean_delay_ms": unified["weighted_mean_delay_ms"],
+        "p95_delay_ms": unified["p95_delay_ms"],
+        "p99_delay_ms": unified["p99_delay_ms"],
+        "mean_loss_percent": unified["packet_loss_percent"],
+        "max_utilization_percent": round(float(np.max(max_utils) * 100.0), 2) if max_utils else None,
+        "sla_violations": unified["sla_violations"],
+        "sla_violation_rate_percent": sla_pct,
+        "carbon_emitted_kg": round(unified["carbon_emitted_kg"], 6),
         "raw_actions": raw_actions,
         "applied_actions": applied_actions,
         "raw_actions_distribution": {int(a): raw_actions.count(a) for a in set(raw_actions)},

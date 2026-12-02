@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.env.green_network_env import GreenNetworkEnv
 from src.data.abilene_loader import AbileneDataLoader, RealTrafficSource, AbileneMissingDataError
 from src.agents.baselines import OSPFBaselineAgent
+from src.metrics import EpisodeMetricsAccumulator, energy_savings_percent, format_metric
 
 
 class FullAbileneValidationCallback(BaseCallback):
@@ -108,11 +109,11 @@ class FullAbileneValidationCallback(BaseCallback):
         )
 
         obs, info = val_env.reset(options={"step": 0})
-        total_energy_kwh = 0.0
-        sla_violations = 0
-        delays = []
-        losses = []
-        steps = 0
+        ci_kg_per_kwh = float(val_env.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+        accumulator = EpisodeMetricsAccumulator(
+            step_duration_s=val_env.step_duration_s,
+            carbon_intensity_kg_per_kwh=ci_kg_per_kwh,
+        )
 
         for _ in range(val_steps):
             if hasattr(agent, "predict"):
@@ -127,40 +128,40 @@ class FullAbileneValidationCallback(BaseCallback):
                 action = 7
 
             obs, reward, terminated, truncated, step_info = val_env.step(action)
-            steps += 1
-
-            power_w = float(step_info.get("total_power_w", 0.0))
-            step_kwh = (power_w * val_env.step_duration_s) / (3600.0 * 1000.0)
-            total_energy_kwh += step_kwh
-
-            avg_delay = float(step_info.get("avg_delay_ms", 0.0))
-            loss_rate = float(step_info.get("packet_loss_rate", 0.0))
-            delays.append(avg_delay)
-            losses.append(loss_rate)
-
-            if avg_delay > val_env.sla_delay_ms or loss_rate > val_env.sla_loss_rate:
-                sla_violations += 1
+            accumulator.record_step(
+                power_w=float(step_info.get("total_power_w", 0.0)),
+                transition_energy_j=float(step_info.get("transition_energy_j", 0.0)),
+                offered_mbps=float(step_info.get("offered_mbps", step_info.get("total_demand_mbps", 0.0))),
+                delivered_mbps=float(step_info.get("delivered_mbps_raw", step_info.get("delivered_mbps", 0.0))),
+                dropped_mbps=float(step_info.get("lost_mbps", 0.0)),
+                flow_delays_ms=val_env.last_flow_delays,
+                flow_weights_mbps=val_env.last_flow_weights,
+                step_avg_delay_ms=float(step_info.get("avg_delay_ms", 0.0)),
+                sla_violation=bool(step_info.get("sla_violation", False)),
+                congested_links=int(step_info.get("congested_links_count", 0)),
+                reward=float(reward),
+                duration_s=float(step_info.get("step_duration_s", val_env.step_duration_s)),
+            )
 
             if terminated or truncated:
                 break
 
         val_env.close()
-
-        delays_arr = np.array(delays, dtype=float)
-        p95_delay = float(np.percentile(delays_arr, 95)) if len(delays_arr) > 0 else 0.0
-        p99_delay = float(np.percentile(delays_arr, 99)) if len(delays_arr) > 0 else 0.0
-        avg_delay = float(np.mean(delays_arr)) if len(delays_arr) > 0 else 0.0
-        mean_loss = float(np.mean(losses)) if len(losses) > 0 else 0.0
-        sla_rate = (sla_violations / steps) * 100.0 if steps > 0 else 0.0
+        unified = accumulator.summarize()
+        sla_pct = round(unified["sla_violation_rate"] * 100.0, 2) if unified["sla_violation_rate"] is not None else None
 
         return {
-            "steps": steps,
-            "total_energy_kwh": round(total_energy_kwh, 4),
-            "sla_violation_percent": round(sla_rate, 2),
-            "avg_delay_ms": round(avg_delay, 3),
-            "p95_delay_ms": round(p95_delay, 3),
-            "p99_delay_ms": round(p99_delay, 3),
-            "mean_packet_loss_rate": round(mean_loss, 5),
+            "steps": unified["steps"],
+            "step_duration_s": unified["step_duration_s"],
+            "steady_state_energy_kwh": round(unified["steady_state_energy_kwh"], 6),
+            "transition_energy_kwh": round(unified["transition_energy_kwh"], 6),
+            "total_energy_kwh": round(unified["total_energy_kwh"], 6),
+            "sla_violation_percent": sla_pct,
+            "avg_delay_ms": round(unified["weighted_mean_delay_ms"], 3) if unified["weighted_mean_delay_ms"] is not None else None,
+            "p95_delay_ms": round(unified["p95_delay_ms"], 3) if unified["p95_delay_ms"] is not None else None,
+            "p99_delay_ms": round(unified["p99_delay_ms"], 3) if unified["p99_delay_ms"] is not None else None,
+            "mean_packet_loss_rate": round(unified["packet_loss_rate"], 5) if unified["packet_loss_rate"] is not None else None,
+            "carbon_emitted_kg": round(unified["carbon_emitted_kg"], 6),
             "switch_toggles": int(val_env.episode_switch_toggles),
         }
 
@@ -185,14 +186,21 @@ class FullAbileneValidationCallback(BaseCallback):
         ppo_metrics = self._evaluate_agent_on_val(eval_model, self.val_steps)
         ospf_metrics = self._evaluate_agent_on_val(ospf_agent, self.val_steps)
 
-        # Baseline comparison
+        # Baseline comparison (preserve None on zero denominator; allow signed savings)
         ref_energy = ospf_metrics["total_energy_kwh"]
-        ppo_savings = ((ref_energy - ppo_metrics["total_energy_kwh"]) / ref_energy * 100.0) if ref_energy > 0 else 0.0
-        ppo_metrics["energy_savings_percent"] = round(ppo_savings, 2)
-        ospf_metrics["energy_savings_percent"] = 0.0
+        ppo_savings = energy_savings_percent(ref_energy, ppo_metrics["total_energy_kwh"])
+        ppo_metrics["energy_savings_percent"] = round(ppo_savings, 2) if ppo_savings is not None else None
+        ospf_metrics["energy_savings_percent"] = 0.0 if ref_energy > 0 else None
 
-        # Safety Criteria: SLA Violation <= 5.0% AND Mean Loss <= 0.015
-        is_safe = bool(ppo_metrics["sla_violation_percent"] <= 5.0 and ppo_metrics["mean_packet_loss_rate"] <= 0.015)
+        # Safety Criteria (traffic-weighted loss): undefined SLA or loss NEVER qualifies as QoS-safe
+        sla_val = ppo_metrics["sla_violation_percent"]
+        loss_val = ppo_metrics["mean_packet_loss_rate"]
+        is_safe = bool(
+            sla_val is not None
+            and loss_val is not None
+            and sla_val <= 5.0
+            and loss_val <= 0.015
+        )
         ppo_metrics["is_qos_safe"] = is_safe
 
         eval_entry = {
@@ -206,8 +214,19 @@ class FullAbileneValidationCallback(BaseCallback):
 
         if self.verbose > 0:
             print(f"    Validation Comparison ({self.val_steps} steps):")
-            print(f"    - PPO:       Energy={ppo_metrics['total_energy_kwh']} kWh (Savings: {ppo_savings:.2f}%) | SLA Viol={ppo_metrics['sla_violation_percent']}% | Loss={ppo_metrics['mean_packet_loss_rate']:.4f} | p95 Delay={ppo_metrics['p95_delay_ms']} ms | Safe={is_safe}")
-            print(f"    - OSPF:      Energy={ospf_metrics['total_energy_kwh']} kWh | SLA Viol={ospf_metrics['sla_violation_percent']}% | Loss={ospf_metrics['mean_packet_loss_rate']:.4f} | p95 Delay={ospf_metrics['p95_delay_ms']} ms")
+            print(
+                f"    - PPO:       Energy={ppo_metrics['total_energy_kwh']} kWh "
+                f"(Savings: {format_metric(ppo_savings, '.2f', '%')}) | "
+                f"SLA Viol={format_metric(sla_val, '.2f', '%')} | "
+                f"Loss={format_metric(loss_val, '.4f')} | "
+                f"p95 Delay={format_metric(ppo_metrics['p95_delay_ms'], '.3f', ' ms')} | Safe={is_safe}"
+            )
+            print(
+                f"    - OSPF:      Energy={ospf_metrics['total_energy_kwh']} kWh | "
+                f"SLA Viol={format_metric(ospf_metrics['sla_violation_percent'], '.2f', '%')} | "
+                f"Loss={format_metric(ospf_metrics['mean_packet_loss_rate'], '.4f')} | "
+                f"p95 Delay={format_metric(ospf_metrics['p95_delay_ms'], '.3f', ' ms')}"
+            )
 
 
 def find_latest_checkpoint(checkpoint_dir: str) -> Optional[Tuple[str, int]]:
@@ -383,17 +402,23 @@ def run_full_training(
     model.save(final_model_path)
     print(f"\n[+] Final trained model saved to: {final_model_path}")
 
-    # 6. Safety-First Best Checkpoint Selection
+    # 6. Safety-First Best Checkpoint Selection (exclude undefined savings from ranking)
     val_records = callback.validation_records
-    safe_checkpoints = [r for r in val_records if r.get("is_qos_safe", False)]
+    safe_checkpoints = [
+        r for r in val_records
+        if r.get("is_qos_safe", False) and r.get("ppo", {}).get("energy_savings_percent") is not None
+    ]
 
     best_checkpoint = None
     best_dest_path = os.path.join(output_dir, "best_model.zip")
     if safe_checkpoints:
-        best_checkpoint = max(safe_checkpoints, key=lambda r: r["ppo"]["energy_savings_percent"])
+        best_checkpoint = max(safe_checkpoints, key=lambda r: float(r["ppo"]["energy_savings_percent"]))
         print(f"\n[+] BEST CHECKPOINT SELECTED: Step {best_checkpoint['timestep']:,}")
-        print(f"    - Safety     : SLA Violations={best_checkpoint['ppo']['sla_violation_percent']}% | Loss={best_checkpoint['ppo']['mean_packet_loss_rate']:.4f}")
-        print(f"    - Efficiency : Energy Savings={best_checkpoint['ppo']['energy_savings_percent']}% vs OSPF Baseline")
+        print(
+            f"    - Safety     : SLA Violations={format_metric(best_checkpoint['ppo']['sla_violation_percent'], '.2f', '%')} | "
+            f"Loss={format_metric(best_checkpoint['ppo']['mean_packet_loss_rate'], '.4f')}"
+        )
+        print(f"    - Efficiency : Energy Savings={format_metric(best_checkpoint['ppo']['energy_savings_percent'], '.2f', '%')} vs OSPF Baseline")
         shutil.copyfile(best_checkpoint["checkpoint_path"], best_dest_path)
         print(f"    - Copied best model to: {best_dest_path}")
         chosen_for_deployment = best_dest_path

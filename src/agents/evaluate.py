@@ -11,8 +11,14 @@ try:
 except ImportError:
     sp_stats = None
 
-from src.env.green_network_env import GreenNetworkEnv, weighted_percentile
+from src.env.green_network_env import GreenNetworkEnv
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
+from src.metrics import (
+    DEFAULT_CARBON_INTENSITY_KG_PER_KWH,
+    EpisodeMetricsAccumulator,
+    carbon_savings_kg,
+    energy_savings_percent,
+)
 
 
 def evaluate_agent(
@@ -22,28 +28,45 @@ def evaluate_agent(
     seed: int = 42,
     options: Optional[Dict[str, Any]] = None,
     include_timeseries: bool = True,
+    baseline_energy_kwh: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Runs an evaluation run over a fixed seed and traffic schedule.
-    Returns timeseries metrics and aggregated summary stats.
+    Uses the unified metrics engine (``EpisodeMetricsAccumulator``) for consistent
+    energy (steady-state + transition), traffic-weighted delay/P95/P99,
+    traffic-weighted packet loss, signed energy savings, and carbon emissions.
     `options` is forwarded to env.reset (intensity, profile, burst, failures).
     """
     obs, info = env.reset(seed=seed, options=options)
 
+    ci_kg_per_kwh = float(env.power_model.profile.base_carbon_intensity_g_per_kwh) / 1000.0
+    accumulator = EpisodeMetricsAccumulator(
+        step_duration_s=env.step_duration_s,
+        carbon_intensity_kg_per_kwh=ci_kg_per_kwh,
+    )
     records = []
-    total_reward = 0.0
-    pooled_delays: List[np.ndarray] = []
-    pooled_weights: List[np.ndarray] = []
 
     for step in range(num_steps):
         action = agent.predict(obs, deterministic=True)
         obs, reward, terminated, truncated, info = env.step(action)
-        total_reward += reward
-        pooled_delays.append(env.last_flow_delays)
-        pooled_weights.append(env.last_flow_weights)
+        accumulator.record_step(
+            power_w=info["total_power_w"],
+            transition_energy_j=info["transition_energy_j"],
+            offered_mbps=info.get("offered_mbps", info["total_demand_mbps"]),
+            delivered_mbps=info.get("delivered_mbps_raw", info["delivered_mbps"]),
+            dropped_mbps=info.get("lost_mbps", 0.0),
+            flow_delays_ms=env.last_flow_delays,
+            flow_weights_mbps=env.last_flow_weights,
+            step_avg_delay_ms=info["avg_delay_ms"],
+            sla_violation=bool(info["sla_violation"]),
+            congested_links=int(info["congested_links_count"]),
+            reward=float(reward),
+            duration_s=float(info.get("step_duration_s", env.step_duration_s)),
+        )
 
         records.append({
             "step": step,
+            "step_duration_s": float(info.get("step_duration_s", env.step_duration_s)),
             "power_w": info["total_power_w"],
             "savings_percent": info["energy_savings_percent"],
             "avg_delay_ms": info["avg_delay_ms"],
@@ -52,6 +75,8 @@ def evaluate_agent(
             "packet_loss_percent": info["packet_loss_percent"],
             "congested_links": info["congested_links_count"],
             "active_cores_count": len(info["active_cores"]),
+            "steady_state_energy_j": info["steady_state_energy_j"],
+            "transition_energy_j": info["transition_energy_j"],
             "step_energy_j": info["step_energy_j"],
             "switch_toggles": info["switch_toggles"],
             "action_changed": info["action_changed"],
@@ -63,23 +88,37 @@ def evaluate_agent(
             break
 
     df = pd.DataFrame(records)
-    delays = np.concatenate(pooled_delays) if pooled_delays else np.zeros(0)
-    weights = np.concatenate(pooled_weights) if pooled_weights else np.zeros(0)
+    unified = accumulator.summarize(baseline_energy_kwh=baseline_energy_kwh)
 
     summary = {
-        "mean_power_w": round(float(df["power_w"].mean()), 2),
-        "mean_savings_percent": round(float(df["savings_percent"].mean()), 2),
-        "mean_delay_ms": round(float(df["avg_delay_ms"].mean()), 2),
-        "max_delay_ms": round(float(df["avg_delay_ms"].max()), 2),
-        "p95_delay_ms": round(weighted_percentile(delays, weights, 95), 3),
-        "p99_delay_ms": round(weighted_percentile(delays, weights, 99), 3),
-        "mean_packet_loss_percent": round(float(df["packet_loss_percent"].mean()), 4),
-        "total_energy_kwh": float(info["episode_energy_kwh"]),
+        "steps": unified["steps"],
+        "step_duration_s": unified["step_duration_s"],
+        "total_duration_s": unified["total_duration_s"],
+        "mean_power_w": unified["mean_power_w"],
+        "effective_mean_power_w": unified["effective_mean_power_w"],
+        "mean_savings_percent": round(float(df["savings_percent"].mean()), 2) if not df.empty else None,
+        "mean_delay_ms": unified["weighted_mean_delay_ms"],
+        "weighted_mean_delay_ms": unified["weighted_mean_delay_ms"],
+        "max_delay_ms": unified["max_delay_ms"],
+        "p95_delay_ms": unified["p95_delay_ms"],
+        "p99_delay_ms": unified["p99_delay_ms"],
+        "packet_loss_rate": unified["packet_loss_rate"],
+        "mean_packet_loss_percent": unified["packet_loss_percent"],
+        "offered_traffic_mbit": unified["offered_traffic_mbit"],
+        "delivered_traffic_mbit": unified["delivered_traffic_mbit"],
+        "dropped_traffic_mbit": unified["dropped_traffic_mbit"],
+        "steady_state_energy_kwh": unified["steady_state_energy_kwh"],
+        "transition_energy_kwh": unified["transition_energy_kwh"],
+        "total_energy_kwh": unified["total_energy_kwh"],
+        "carbon_intensity_kg_per_kwh": unified["carbon_intensity_kg_per_kwh"],
+        "carbon_emitted_kg": unified["carbon_emitted_kg"],
+        "energy_savings_percent": unified["energy_savings_percent"],
+        "carbon_savings_kg": unified["carbon_savings_kg"],
         "switch_toggles": int(info["episode_switch_toggles"]),
         "action_changes": int(info["episode_action_changes"]),
-        "sla_violation_rate": float(df["sla_violation"].mean()),
-        "total_congested_events": int(df["congested_links"].sum()),
-        "cumulative_reward": round(float(total_reward), 2),
+        "sla_violation_rate": unified["sla_violation_rate"],
+        "total_congested_events": unified["total_congested_events"],
+        "cumulative_reward": unified["cumulative_reward"],
     }
     if include_timeseries:
         summary["timeseries"] = records
@@ -127,9 +166,21 @@ def run_full_benchmark(rl_agent: Any, num_steps: int = 120, seed: int = 100) -> 
         "Green RL Agent (Ours)": rl_agent
     }
 
-    results = {}
+    results: Dict[str, Any] = {}
+    baseline_energy_kwh: Optional[float] = None
     for name, agent in agents.items():
         print(f"[*] Running benchmark for: {name}...")
-        results[name] = evaluate_agent(agent, env, num_steps=num_steps, seed=seed)
+        res = evaluate_agent(
+            agent,
+            env,
+            num_steps=num_steps,
+            seed=seed,
+            baseline_energy_kwh=baseline_energy_kwh,
+        )
+        if baseline_energy_kwh is None:
+            baseline_energy_kwh = res["total_energy_kwh"]
+            res["energy_savings_percent"] = 0.0
+            res["carbon_savings_kg"] = 0.0
+        results[name] = res
 
     return results
