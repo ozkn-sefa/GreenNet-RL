@@ -139,10 +139,9 @@ class TrafficGenerator:
             multiplier = diurnal_factor * self.traffic_intensity
             if is_burst:
                 multiplier *= self.burst_multiplier
-            base_flows = max(10, int(round(host_count * 0.40)))
-            target_flow_count = max(6, int(round(base_flows * (self.traffic_intensity ** 0.85))))
+            target_flow_count = max(6, int(round(active_flow_count * (self.traffic_intensity ** 0.85))))
             if is_burst:
-                target_flow_count = int(round(target_flow_count * 1.35))
+                target_flow_count = int(round(target_flow_count * 1.6))
 
         demands: List[FlowDemand] = []
         selected_pairs: Set[Tuple[str, str]] = set()
@@ -181,18 +180,18 @@ class TrafficGenerator:
             if src_counts.get(src, 0) >= max_flows_per_host or dst_counts.get(dst, 0) >= max_flows_per_host:
                 continue
 
-            src_counts[src] = src_counts.get(src, 0) + 1
-            dst_counts[dst] = dst_counts.get(dst, 0) + 1
-            selected_pairs.add((src, dst))
-
             # Robust pod extraction (works for FatTree h_0_0_0 and WAN h_sea)
             src_pod = src.split("_")[1] if len(src.split("_")) > 1 else src
             dst_pod = dst.split("_")[1] if len(dst.split("_")) > 1 else dst
             is_inter_pod = (src_pod != dst_pod)
 
-            # Modulate probability based on inter_pod_ratio
+            # Modulate probability based on inter_pod_ratio BEFORE consuming host/pair quotas (CC-02)
             if is_inter_pod and self.np_random.rand() > self.inter_pod_ratio:
                 continue
+
+            src_counts[src] = src_counts.get(src, 0) + 1
+            dst_counts[dst] = dst_counts.get(dst, 0) + 1
+            selected_pairs.add((src, dst))
 
             # Demand size: log-normal or Pareto distribution (mice vs elephant flows)
             if self.workload_profile == "datacenter_pareto":

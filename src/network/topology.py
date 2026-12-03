@@ -371,26 +371,62 @@ class AbileneTopology:
         return list(self.graph.edges())
 
 
+TOPOLOGY_SPECS: Dict[str, Dict[str, Any]] = {
+    "fattree_k4": {
+        "aliases": ("fattree_k4", "k4", "fattree-k4"),
+        "default_capacity_mbps": 1000.0,
+        "builder": lambda cap: FatTreeTopology(k=4, link_capacity_mbps=cap),
+    },
+    "fattree_k6": {
+        "aliases": ("fattree_k6", "k6", "fattree-k6"),
+        "default_capacity_mbps": 1000.0,
+        "builder": lambda cap: FatTreeTopology(k=6, link_capacity_mbps=cap),
+    },
+    "nsfnet": {
+        "aliases": ("nsfnet", "wan", "nsfnet_wan"),
+        "default_capacity_mbps": 1000.0,
+        "builder": lambda cap: NSFNETTopology(link_capacity_mbps=cap),
+    },
+    "abilene": {
+        "aliases": ("abilene", "abilenetopology", "abilene_wan"),
+        "default_capacity_mbps": 2500.0,
+        "builder": lambda cap: AbileneTopology(link_capacity_mbps=cap),
+    },
+}
+
+_ALIAS_TO_CANONICAL: Dict[str, str] = {
+    alias: canonical
+    for canonical, spec in TOPOLOGY_SPECS.items()
+    for alias in spec["aliases"]
+}
+
+
+def resolve_topology_name(topology_type: str) -> str:
+    """Resolve a topology alias to its canonical name or raise ValueError (CC-03/04)."""
+    if not isinstance(topology_type, str) or not topology_type.strip():
+        raise ValueError(f"Unsupported topology_type: {topology_type!r}")
+    key = topology_type.strip().lower()
+    if key not in _ALIAS_TO_CANONICAL:
+        supported = ", ".join(sorted(TOPOLOGY_SPECS.keys()))
+        raise ValueError(f"Unsupported topology_type: {topology_type!r}. Supported: {supported}.")
+    return _ALIAS_TO_CANONICAL[key]
+
+
 class TopologyFactory:
-    """Factory to instantiate parameterized Fat-Tree and WAN topologies."""
+    """Centralized factory for Fat-Tree and WAN topologies (no silent fallback)."""
+
+    @staticmethod
+    def default_capacity_mbps(topology_type: str) -> float:
+        canonical = resolve_topology_name(topology_type)
+        return float(TOPOLOGY_SPECS[canonical]["default_capacity_mbps"])
 
     @staticmethod
     def create(topology_type: str = "fattree_k4", link_capacity_mbps: Any = None) -> Any:
-        topo = topology_type.lower()
-        if topo in ["fattree_k4", "k4", "fattree-k4"]:
-            cap = 1000.0 if link_capacity_mbps is None else float(link_capacity_mbps)
-            return FatTreeTopology(k=4, link_capacity_mbps=cap)
-        elif topo in ["fattree_k6", "k6", "fattree-k6"]:
-            cap = 1000.0 if link_capacity_mbps is None else float(link_capacity_mbps)
-            return FatTreeTopology(k=6, link_capacity_mbps=cap)
-        elif topo in ["nsfnet", "wan", "nsfnet_wan"]:
-            cap = 1000.0 if link_capacity_mbps is None else float(link_capacity_mbps)
-            return NSFNETTopology(link_capacity_mbps=cap)
-        elif topo in ["abilene", "abilenetopology", "abilene_wan"]:
-            cap = 2500.0 if link_capacity_mbps is None else float(link_capacity_mbps)
-            return AbileneTopology(link_capacity_mbps=cap)
-        else:
-            cap = 1000.0 if link_capacity_mbps is None else float(link_capacity_mbps)
-            return FatTreeTopology(k=4, link_capacity_mbps=cap)
+        canonical = resolve_topology_name(topology_type)
+        spec = TOPOLOGY_SPECS[canonical]
+        cap = float(spec["default_capacity_mbps"]) if link_capacity_mbps is None else float(link_capacity_mbps)
+        if cap <= 0.0:
+            raise ValueError(f"link_capacity_mbps must be positive, got {cap!r}.")
+        return spec["builder"](cap)
 
 

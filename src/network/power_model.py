@@ -47,12 +47,12 @@ class SwitchPowerProfile:
     port_off_power_w: float = 0.0         # Power per administratively-down port
     eee_min_active_fraction: float = 0.05  # LPI refresh/wake overhead: min fraction of time in active
     lpi_util_threshold: float = 0.0       # utilization <= threshold => port is in pure LPI
-    # Transition costs (energy spent while changing state)
-    wakeup_energy_penalty_j: float = 3000.0  # switch sleep -> active (boot / link training), ~140 W * ~20 s
+    # Transition costs (Fast-Wake Low-Power Standby: chassis stays at 8W Suspend-to-RAM, not cold power-off)
+    wakeup_energy_penalty_j: float = 350.0   # standby -> active (ASIC wake + link training), ~140 W * ~2.5 s
     port_wakeup_energy_j: float = 2.0        # admin-down -> up of a single port (link training)
-    wakeup_latency_s: float = 20.0           # physical time before a woken switch stabilizes
-    wakeup_sync_delay_ms: float = 0.85       # transient ASIC/table sync delay while switch is waking up
-    wakeup_capacity_factor: float = 0.85     # effective forwarding capacity ratio during wake-up window
+    wakeup_latency_s: float = 2.5            # physical fast-wake time from 8W low-power standby
+    wakeup_sync_delay_ms: float = 0.45       # transient ASIC/table sync delay while switch is waking up
+    wakeup_capacity_factor: float = 0.90     # effective forwarding capacity ratio during wake-up window
     # Carbon emission parameters (Türkiye / EU grid average ~420 g CO2 / kWh)
     base_carbon_intensity_g_per_kwh: float = 420.0
 
