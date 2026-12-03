@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import queue
 import shutil
-import tempfile
 import threading
 import time
 from typing import Dict, Any, FrozenSet, List, Optional, Tuple
@@ -19,6 +18,19 @@ from stable_baselines3 import PPO, DQN
 from stable_baselines3.common.callbacks import BaseCallback
 
 from src.env.green_network_env import GreenNetworkEnv
+from src.agents.checkpoint_bundle import (
+    COMPONENT_MODEL,
+    BundlePublicationRecoveredError,
+    BundlePublicationRollbackError,
+    StagedOp,
+    build_sb3_checkpoint_metadata,
+    cleanup_paths as _cleanup_paths,
+    create_sibling_temp_path,
+    load_checkpoint_metadata,
+    publish_staged_files,
+    stage_bundle,
+    stage_sb3_bundle,
+)
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent
 from src.network.traffic import TrafficGenerator
@@ -88,21 +100,8 @@ STATE_STOPPING: str = "STOPPING"
 STATE_PUBLISHING: str = "PUBLISHING"
 
 
-class _PublicationRollbackError(RuntimeError):
-    """Raised when checkpoint publication fails and rollback cannot restore all destinations."""
-
-    def __init__(self, cause_name: str, preserved_backups: List[Path]) -> None:
-        super().__init__(f"Publication failed ({cause_name}) and rollback failed.")
-        self.cause_name = cause_name
-        self.preserved_backups = preserved_backups
-
-
-class _PublicationRecoveredError(RuntimeError):
-    """Raised when checkpoint publication fails but all modified destinations were restored."""
-
-    def __init__(self, cause_name: str) -> None:
-        super().__init__(f"Publication failed ({cause_name}); previous checkpoints restored.")
-        self.cause_name = cause_name
+_PublicationRollbackError = BundlePublicationRollbackError
+_PublicationRecoveredError = BundlePublicationRecoveredError
 
 
 def validate_algorithm(algo: str) -> str:
@@ -179,6 +178,92 @@ def resolve_model_save_path(
     return candidate
 
 
+def _infer_checkpoint_algo(path: Path, explicit_algo: Optional[str] = None) -> str:
+    """Determine authoritative algorithm from bundle metadata or validated hint/filename."""
+    meta = load_checkpoint_metadata(str(path), required=False)
+    if meta is not None:
+        meta_algo = validate_algorithm(str(meta["algo"]))
+        if explicit_algo is not None and validate_algorithm(explicit_algo) != meta_algo:
+            raise ValueError(
+                f"Checkpoint algorithm mismatch for '{path.name}': "
+                f"requested '{validate_algorithm(explicit_algo)}', bundle metadata has '{meta_algo}'."
+            )
+        return meta_algo
+    if explicit_algo is not None:
+        return validate_algorithm(explicit_algo)
+    if path.name.lower().startswith("dqn_"):
+        return "DQN"
+    return "PPO"
+
+
+def resolve_existing_checkpoint(
+    topology_type: str,
+    *,
+    algo: Optional[str] = None,
+    explicit_path: Optional[str | os.PathLike] = None,
+    models_dir: Optional[Path] = None,
+    confine_to_models_dir: bool = True,
+) -> Tuple[Path, str]:
+    """Resolve an existing checkpoint path and its actual PPO/DQN algorithm identity.
+
+    Enforces SEC-01 containment inside ``models_dir`` when ``confine_to_models_dir`` is True,
+    rejecting null bytes, directory traversal, non-``.zip`` targets, and symlinks/junctions
+    escaping the trusted models directory. Never falls back to checkpoints of other topologies
+    or unsafe ``final_model.zip`` candidates.
+    """
+    canonical_topo = validate_topology(topology_type)
+    trusted_root = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
+
+    if explicit_path is not None:
+        raw_str = str(explicit_path)
+        if not raw_str or "\x00" in raw_str:
+            raise ValueError("Invalid checkpoint path.")
+        candidate = Path(raw_str)
+        if not candidate.is_absolute() and models_dir is not None and not candidate.exists():
+            candidate = trusted_root / candidate
+        resolved = candidate.resolve(strict=False)
+        if confine_to_models_dir:
+            if not resolved.is_relative_to(trusted_root) or resolved == trusted_root:
+                raise ValueError("Checkpoint path escapes trusted models directory.")
+        if resolved.suffix.lower() != ".zip":
+            raise ValueError("Checkpoint path must reference a '.zip' archive.")
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {resolved}")
+        return resolved, _infer_checkpoint_algo(resolved, algo)
+
+    candidates: List[Tuple[Path, str]] = []
+    if algo is not None:
+        v_algo = validate_algorithm(algo)
+        candidates.append((resolve_model_save_path(v_algo, canonical_topo, models_dir=trusted_root), v_algo))
+        if v_algo == "PPO" and canonical_topo == "abilene":
+            candidates.append(((trusted_root / "abilene_full_training" / "best_model.zip").resolve(strict=False), "PPO"))
+        if v_algo == "PPO" and canonical_topo == "fattree_k4":
+            candidates.append(((trusted_root / "ppo_green_agent.zip").resolve(strict=False), "PPO"))
+    else:
+        topo_specific: List[Tuple[int, Path, str]] = []
+        for cand_algo in ("PPO", "DQN"):
+            p = resolve_model_save_path(cand_algo, canonical_topo, models_dir=trusted_root)
+            if p.is_file():
+                topo_specific.append((p.stat().st_mtime_ns, p, cand_algo))
+        topo_specific.sort(key=lambda item: item[0], reverse=True)
+        for _, p, cand_algo in topo_specific:
+            candidates.append((p, cand_algo))
+        if canonical_topo == "abilene":
+            candidates.append(((trusted_root / "abilene_full_training" / "best_model.zip").resolve(strict=False), "PPO"))
+        if canonical_topo == "fattree_k4":
+            candidates.append(((trusted_root / "ppo_green_agent.zip").resolve(strict=False), "PPO"))
+
+    for cand_path, default_algo in candidates:
+        if not cand_path.is_relative_to(trusted_root) or cand_path == trusted_root:
+            continue
+        if cand_path.is_file():
+            return cand_path, _infer_checkpoint_algo(cand_path, algo or default_algo)
+
+    raise FileNotFoundError(
+        f"No trained RL checkpoint found for topology '{canonical_topo}' in '{trusted_root}'."
+    )
+
+
 def _is_thread_alive(thread: Optional[threading.Thread]) -> bool:
     """Check thread liveness safely, supporting lightweight test doubles without is_alive()."""
     return bool(thread is not None and hasattr(thread, "is_alive") and thread.is_alive())
@@ -186,106 +271,88 @@ def _is_thread_alive(thread: Optional[threading.Thread]) -> bool:
 
 def _create_sibling_temp_path(target_path: Path, suffix: str = ".tmp.zip") -> Path:
     """Allocate a unique temporary file path in the same directory as ``target_path``."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target_path.parent),
-        prefix=f".{target_path.stem}.",
-        suffix=suffix,
-    )
-    os.close(fd)
-    return Path(tmp_name)
+    kind = "bak" if "bak" in suffix else "tmp"
+    return create_sibling_temp_path(target_path, kind=kind)
 
 
-def _cleanup_paths(paths: List[Path]) -> None:
-    """Best-effort removal of temporary files created during staging."""
-    for path in paths:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            logger.warning("Failed to remove temporary artifact: %s", path.name)
-
-
-def _stage_model_artifacts(model: Any, destinations: List[Path]) -> List[Tuple[Path, Path]]:
+def _stage_model_artifacts(
+    model: Any,
+    destinations: List[Path],
+    *,
+    algo: Optional[str] = None,
+    env: Any = None,
+    topology_type: Optional[str] = None,
+) -> List[StagedOp]:
     """Serialize ``model`` into sibling temporary files before modifying any final destination.
 
     Runs outside the manager lock so expensive serialization never blocks HTTP callers.
-    Returns ``[(staged_tmp_path, final_destination), ...]``.
+    For real SB3 models, stages complete verified checkpoint bundles (model archive,
+    optional VecNormalize state, SHA-256 digest metadata, and obsolete-sidecar removals).
+    Returns ``[(staged_tmp_path_or_none, final_destination), ...]``.
     """
     if not destinations:
         return []
-    staged: List[Tuple[Path, Path]] = []
-    primary_tmp = _create_sibling_temp_path(destinations[0], suffix=".tmp.zip")
-    staged.append((primary_tmp, destinations[0]))
+
+    is_real_sb3_model = (
+        algo is not None
+        and hasattr(model, "observation_space")
+        and hasattr(model, "action_space")
+        and hasattr(model, "gamma")
+    )
+    if is_real_sb3_model:
+        metadata = build_sb3_checkpoint_metadata(
+            model,
+            algo=algo,
+            policy_origin=f"pure_{algo.lower()}",
+            env=env,
+            topology_type=topology_type,
+        )
+        # Fill explicit defaults only for minimal non-GreenNetworkEnv test harnesses.
+        if metadata.get("green_mode") is None:
+            metadata["green_mode"] = "switch_sleep"
+        if metadata.get("reward_scale") is None:
+            metadata["reward_scale"] = 1.0
+        if metadata.get("reward_cfg") is None:
+            metadata["reward_cfg"] = {}
+
+        vec_env = getattr(model, "get_vec_normalize_env", lambda: None)()
+        active_vec = vec_env if (vec_env is not None and hasattr(vec_env, "save")) else None
+        staged: List[StagedOp] = []
+        try:
+            primary_ops = stage_sb3_bundle(model, destinations[0], metadata, vec_env=active_vec)
+            staged.extend(primary_ops)
+            primary_model_tmp = primary_ops[0][0]
+            assert primary_model_tmp is not None
+            for extra_dst in destinations[1:]:
+                extra_ops = stage_bundle(
+                    extra_dst,
+                    {COMPONENT_MODEL: lambda p, src=primary_model_tmp: shutil.copyfile(str(src), str(p))},
+                    metadata,
+                )
+                staged.extend(extra_ops)
+            return staged
+        except Exception:
+            _cleanup_paths([tmp for tmp, _ in staged])
+            raise
+
+    staged_raw: List[StagedOp] = []
+    primary_tmp = create_sibling_temp_path(destinations[0], kind="tmp")
+    staged_raw.append((primary_tmp, destinations[0]))
     try:
         model.save(str(primary_tmp))
         for extra_dst in destinations[1:]:
-            extra_tmp = _create_sibling_temp_path(extra_dst, suffix=".tmp.zip")
-            staged.append((extra_tmp, extra_dst))
+            extra_tmp = create_sibling_temp_path(extra_dst, kind="tmp")
+            staged_raw.append((extra_tmp, extra_dst))
             shutil.copyfile(str(primary_tmp), str(extra_tmp))
-        return staged
+        return staged_raw
     except Exception:
-        _cleanup_paths([tmp for tmp, _ in staged])
+        _cleanup_paths([tmp for tmp, _ in staged_raw])
         raise
 
 
-def _publish_staged_artifacts(staged: List[Tuple[Path, Path]]) -> None:
-    """Publish staged temporary artifacts with best-effort rollback on recoverable errors.
-
-    NOTE: Individual ``os.replace()`` calls with sibling backups recover cleanly from
-    runtime I/O, permission, or lock errors on subsequent destinations, but do NOT
-    provide multi-file OS power-loss/crash atomicity.
-    """
-    backups: List[Tuple[Path, bool, Optional[Path]]] = []
-    modified: List[Tuple[Path, bool, Optional[Path]]] = []
-    remaining_tmps: List[Path] = [tmp for tmp, _ in staged]
-
-    try:
-        # 1. Capture pre-existing checkpoint state for every destination before modifying any target.
-        for _, dst in staged:
-            if dst.exists():
-                bak = _create_sibling_temp_path(dst, suffix=".bak.zip")
-                shutil.copyfile(str(dst), str(bak))
-                backups.append((dst, True, bak))
-            else:
-                backups.append((dst, False, None))
-
-        # 2. Replace each destination from its staged sibling temp file.
-        for (tmp_path, dst), backup_entry in zip(staged, backups):
-            os.replace(str(tmp_path), str(dst))
-            remaining_tmps.remove(tmp_path)
-            modified.append(backup_entry)
-    except Exception as pub_exc:
-        _cleanup_paths(remaining_tmps)
-        rollback_errors: List[Exception] = []
-        preserved_backups: List[Path] = []
-        unused_backups: List[Path] = []
-
-        # Restore modified destinations in reverse order.
-        for dst, existed_before, bak_path in reversed(modified):
-            try:
-                if existed_before and bak_path is not None:
-                    os.replace(str(bak_path), str(dst))
-                elif not existed_before and dst.exists():
-                    dst.unlink()
-            except Exception as rb_exc:
-                rollback_errors.append(rb_exc)
-                logger.exception("Checkpoint rollback failed for %s", dst.name)
-                if bak_path is not None and bak_path.exists():
-                    preserved_backups.append(bak_path)
-
-        # Clean up backups belonging to unmodified destinations (never modified).
-        modified_dsts = {dst for dst, _, _ in modified}
-        for dst, _, bak_path in backups:
-            if dst not in modified_dsts and bak_path is not None:
-                unused_backups.append(bak_path)
-        _cleanup_paths(unused_backups)
-
-        if rollback_errors:
-            raise _PublicationRollbackError(type(pub_exc).__name__, preserved_backups) from pub_exc
-        raise _PublicationRecoveredError(type(pub_exc).__name__) from pub_exc
-
-    # All destinations published successfully; remove backup copies.
-    _cleanup_paths([bak for _, _, bak in backups if bak is not None])
+def _publish_staged_artifacts(staged: List[StagedOp]) -> None:
+    """Publish staged temporary artifacts via the shared transactional publisher."""
+    publish_staged_files(staged)
 
 
 class LiveTrainingCallback(BaseCallback):
@@ -373,6 +440,9 @@ class LiveTrainingManager:
         self.stop_flag: threading.Event = threading.Event()
         self.telemetry_queue: queue.Queue = queue.Queue()
         self.model: Optional[Any] = None
+        self.last_published_algo: Optional[str] = None
+        self.last_published_topology: Optional[str] = None
+        self.last_published_path: Optional[Path] = None
         self.models_dir: Path = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
 
     def _effective_state_locked(self) -> str:
@@ -547,7 +617,13 @@ class LiveTrainingManager:
                 return
 
             # Stage all temporary artifacts outside self._lock while run remains cancellable.
-            staged_artifacts = _stage_model_artifacts(candidate_model, destinations)
+            staged_artifacts = _stage_model_artifacts(
+                candidate_model,
+                destinations,
+                algo=algo,
+                env=env,
+                topology_type=topology_type,
+            )
 
             # Linearization point: commit to PUBLISHING or honor accepted cancellation.
             if not self._enter_publishing_if_not_cancelled(run_id, run_stop_event):
@@ -568,6 +644,9 @@ class LiveTrainingManager:
             with self._lock:
                 if self._active_run_id == run_id:
                     self.model = candidate_model
+                    self.last_published_algo = algo
+                    self.last_published_topology = topology_type
+                    self.last_published_path = destinations[0]
 
             self.telemetry_queue.put({
                 "type": "train_complete",
@@ -747,22 +826,33 @@ class LiveHeadToHeadArena:
     Executes a side-by-side battle between OSPF (Classic) and RL Agent (Ours)
     using isolated environment states, identical immutable per-step demand snapshots,
     and unified energy/carbon accounting over the configured ``step_duration_s``.
+
+    When no validated RL policy is loaded, ``step()`` exposes ``rl_policy_loaded=False``
+    and ``active_policy_type="UNLOADED"`` while returning ``None`` for all RL and
+    comparison savings metrics (never substituting a hardcoded action or heuristic).
     """
 
-    def __init__(self, topology_type: str = "fattree_k4", step_duration_s: Optional[float] = None):
-        self.topology_type = topology_type
+    def __init__(
+        self,
+        topology_type: str = "fattree_k4",
+        step_duration_s: Optional[float] = None,
+        models_dir: Optional[Path] = None,
+    ):
+        self.topology_type = validate_topology(topology_type)
+        self._step_duration_s = step_duration_s
+        self.models_dir: Path = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
         self.env_ospf = GreenNetworkEnv(
-            topology_type=topology_type,
+            topology_type=self.topology_type,
             max_steps_per_episode=500,
             step_duration_s=step_duration_s,
         )
         self.env_rl = GreenNetworkEnv(
-            topology_type=topology_type,
+            topology_type=self.topology_type,
             max_steps_per_episode=500,
             step_duration_s=step_duration_s,
         )
         self.ospf_agent = OSPFBaselineAgent(env=self.env_ospf)
-        self.rl_agent = None
+        self.rl_agent: Optional[GreenRLAgent] = None
         self.step_idx = 0
         self.episodes_completed = 0
         self.total_joules_ospf = 0.0
@@ -774,8 +864,58 @@ class LiveHeadToHeadArena:
         self._seed: int = 101
         self.reset(seed=101)
 
-    def load_rl_agent(self, model_path: Optional[str] = None):
-        self.rl_agent = GreenRLAgent(env=self.env_rl, algo="PPO", model_path=model_path)
+    def set_topology(self, topology_type: str) -> None:
+        """Switch arena topology and clear any previously loaded incompatible RL policy."""
+        canonical = validate_topology(topology_type)
+        self.topology_type = canonical
+        self.env_ospf = GreenNetworkEnv(
+            topology_type=canonical,
+            max_steps_per_episode=500,
+            step_duration_s=self._step_duration_s,
+        )
+        self.env_rl = GreenNetworkEnv(
+            topology_type=canonical,
+            max_steps_per_episode=500,
+            step_duration_s=self._step_duration_s,
+        )
+        self.ospf_agent = OSPFBaselineAgent(env=self.env_ospf)
+        self.rl_agent = None
+        self.reset(seed=self._seed)
+
+    def unload_rl_agent(self) -> None:
+        """Clear the active RL policy so the arena reports UNLOADED truthfully."""
+        self.rl_agent = None
+
+    def load_rl_agent(
+        self,
+        model_path: Optional[str] = None,
+        *,
+        algo: Optional[str] = None,
+    ) -> GreenRLAgent:
+        """Resolve, validate, and load an explicit RL checkpoint without heuristic fallback."""
+        resolved_path, resolved_algo = resolve_existing_checkpoint(
+            self.topology_type,
+            algo=algo,
+            explicit_path=model_path,
+            models_dir=self.models_dir,
+            confine_to_models_dir=True,
+        )
+        agent = GreenRLAgent(
+            env=self.env_rl,
+            algo=resolved_algo,
+            model_path=str(resolved_path),
+            allow_heuristic_fallback=False,
+        )
+        self.rl_agent = agent
+        self.reset(seed=self._seed)
+        return agent
+
+    def _has_loaded_rl_policy(self) -> bool:
+        return bool(
+            self.rl_agent is not None
+            and getattr(self.rl_agent, "is_trained", False)
+            and not getattr(self.rl_agent, "fallback_active", False)
+        )
 
     def reset(self, seed: int = 101):
         self._seed = int(seed)
@@ -814,29 +954,73 @@ class LiveHeadToHeadArena:
         self.obs_ospf, r_ospf, term_ospf, trunc_ospf, self.info_ospf = self.env_ospf.step(
             act_ospf, external_demands=demand_snapshot
         )
+        ospf_w = float(self.info_ospf["total_power_w"])
+        self.total_joules_ospf += float(self.info_ospf["step_energy_j"])
+        step_dur_s = float(self.env_ospf.step_duration_s)
+        self.total_offered_mbit += float(self.info_ospf.get("offered_mbps", 0.0)) * step_dur_s
+        ospf_kwh = joules_to_kwh(self.total_joules_ospf)
 
-        # 2. RL Step (receives an identical isolated copy of demand_snapshot)
-        if self.rl_agent:
-            act_rl = self.rl_agent.predict(self.obs_rl, deterministic=True)
-        else:
-            act_rl = 4  # default balanced
+        ospf_payload = {
+            "power_w": ospf_w,
+            "delay_ms": self.info_ospf["avg_delay_ms"],
+            "active_cores": self.info_ospf["active_cores"],
+            "congested": self.info_ospf["congested_links_count"],
+            "packet_loss": self.info_ospf["packet_loss_percent"],
+            "total_joules": round(self.total_joules_ospf, 1),
+            "total_energy_kwh": round(ospf_kwh, 6),
+        }
+
+        # 2. Unloaded RL state: never execute fake actions or report fabricated savings.
+        if not self._has_loaded_rl_policy():
+            episode_ended = bool(term_ospf or trunc_ospf)
+            if episode_ended:
+                self._episode_done = True
+                self.episodes_completed += 1
+            return {
+                "type": "battle_step",
+                "step": self.step_idx,
+                "step_duration_s": step_dur_s,
+                "episode_ended": episode_ended,
+                "episodes_completed": self.episodes_completed,
+                "total_offered_mbit": self.total_offered_mbit,
+                "rl_policy_loaded": False,
+                "active_policy_type": "UNLOADED",
+                "policy_origin": None,
+                "ospf": ospf_payload,
+                "rl": {
+                    "power_w": None,
+                    "delay_ms": None,
+                    "active_cores": None,
+                    "congested": None,
+                    "packet_loss": None,
+                    "total_joules": None,
+                    "total_energy_kwh": None,
+                },
+                "comparison": {
+                    "watts_saved": None,
+                    "percent_saved": None,
+                    "energy_savings_percent": None,
+                    "cumulative_joules_saved": None,
+                    "carbon_saved_kg": None,
+                    "carbon_saved_grams": None,
+                },
+            }
+
+        # 3. Loaded RL Step (receives an identical isolated copy of demand_snapshot)
+        assert self.rl_agent is not None
+        act_rl = self.rl_agent.predict(self.obs_rl, deterministic=True)
         self.obs_rl, r_rl, term_rl, trunc_rl, self.info_rl = self.env_rl.step(
             act_rl, external_demands=demand_snapshot
         )
 
-        # Accumulate actual step energy in Joules (steady-state P * step_duration_s + transition_energy_j)
-        ospf_w = float(self.info_ospf["total_power_w"])
         rl_w = float(self.info_rl["total_power_w"])
-        self.total_joules_ospf += float(self.info_ospf["step_energy_j"])
         self.total_joules_rl += float(self.info_rl["step_energy_j"])
-        self.total_offered_mbit += float(self.info_rl.get("offered_mbps", 0.0)) * float(self.env_rl.step_duration_s)
 
         episode_ended = bool(term_ospf or trunc_ospf or term_rl or trunc_rl)
         if episode_ended:
             self._episode_done = True
             self.episodes_completed += 1
 
-        ospf_kwh = joules_to_kwh(self.total_joules_ospf)
         rl_kwh = joules_to_kwh(self.total_joules_rl)
         joules_saved = self.total_joules_ospf - self.total_joules_rl
         energy_saved_pct = compute_energy_savings_percent(self.total_joules_ospf, self.total_joules_rl)
@@ -851,15 +1035,10 @@ class LiveHeadToHeadArena:
             "episode_ended": episode_ended,
             "episodes_completed": self.episodes_completed,
             "total_offered_mbit": self.total_offered_mbit,
-            "ospf": {
-                "power_w": ospf_w,
-                "delay_ms": self.info_ospf["avg_delay_ms"],
-                "active_cores": self.info_ospf["active_cores"],
-                "congested": self.info_ospf["congested_links_count"],
-                "packet_loss": self.info_ospf["packet_loss_percent"],
-                "total_joules": round(self.total_joules_ospf, 1),
-                "total_energy_kwh": round(ospf_kwh, 6),
-            },
+            "rl_policy_loaded": True,
+            "active_policy_type": self.rl_agent.active_policy_type,
+            "policy_origin": self.rl_agent.policy_origin,
+            "ospf": ospf_payload,
             "rl": {
                 "power_w": rl_w,
                 "delay_ms": self.info_rl["avg_delay_ms"],

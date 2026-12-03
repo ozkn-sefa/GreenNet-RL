@@ -38,12 +38,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.env.green_network_env import GreenNetworkEnv
 from src.data.abilene_loader import AbileneDataLoader, RealTrafficSource, AbileneMissingDataError
 from src.agents.baselines import OSPFBaselineAgent
-from src.agents.rl_agent import (
-    _atomic_write_json,
-    build_checkpoint_metadata,
-    checkpoint_metadata_path,
-    load_checkpoint_metadata,
+from src.agents.checkpoint_bundle import (
+    build_sb3_checkpoint_metadata,
+    promote_bundle,
+    save_sb3_bundle,
     validate_checkpoint_compatibility,
+    verify_bundle,
 )
 from src.metrics import EpisodeMetricsAccumulator, energy_savings_percent, format_metric
 
@@ -61,6 +61,7 @@ class FullAbileneValidationCallback(BaseCallback):
         checkpoint_dir: str = "models/abilene_full_training",
         loader: Optional[AbileneDataLoader] = None,
         green_mode: str = "link_level",
+        policy_origin: str = "pure_ppo",
         verbose: int = 1,
     ):
         super().__init__(verbose)
@@ -69,6 +70,7 @@ class FullAbileneValidationCallback(BaseCallback):
         self.checkpoint_dir = checkpoint_dir
         self.loader = loader or AbileneDataLoader()
         self.green_mode = green_mode
+        self.policy_origin = policy_origin
         self.last_eval_step = 0
         self.training_history: List[Dict[str, Any]] = []
         self.validation_records: List[Dict[str, Any]] = []
@@ -174,9 +176,16 @@ class FullAbileneValidationCallback(BaseCallback):
 
     def _run_evaluation_and_checkpoint(self, timestep: int):
         checkpoint_path = os.path.join(self.checkpoint_dir, f"checkpoint_step_{timestep}.zip")
-        self.model.save(checkpoint_path)
+        metadata = build_sb3_checkpoint_metadata(
+            self.model,
+            algo="PPO",
+            policy_origin=self.policy_origin,
+            env=self.training_env,
+            topology_type="abilene",
+        )
+        save_sb3_bundle(self.model, checkpoint_path, metadata)
         if self.verbose > 0:
-            print(f"\n[*] [Checkpoint @ {timestep:,} steps] Saved model to {checkpoint_path}")
+            print(f"\n[*] [Checkpoint @ {timestep:,} steps] Saved verified bundle to {checkpoint_path}")
 
         class ModelWrapper:
             def __init__(self, m):
@@ -253,6 +262,66 @@ def find_latest_checkpoint(checkpoint_dir: str) -> Optional[Tuple[str, int]]:
     if highest_path is not None:
         return (highest_path, highest_step)
     return None
+
+
+def select_and_promote_safe_checkpoint(
+    val_records: List[Dict[str, Any]],
+    output_dir: str,
+    primary_save_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Select and promote the highest-saving QoS-safe checkpoint bundle.
+
+    Never promotes an unsafe ``final_model.zip`` when no QoS-safe candidate exists,
+    and preserves any pre-existing valid deployment bundle untouched.
+    """
+    safe_checkpoints = [
+        r for r in val_records
+        if r.get("is_qos_safe", False) and r.get("ppo", {}).get("energy_savings_percent") is not None
+    ]
+    best_dest_path = os.path.join(output_dir, "best_model.zip")
+
+    if safe_checkpoints:
+        best_checkpoint = max(safe_checkpoints, key=lambda r: float(r["ppo"]["energy_savings_percent"]))
+        print(f"\n[+] BEST CHECKPOINT SELECTED: Step {best_checkpoint['timestep']:,}")
+        print(
+            f"    - Safety     : SLA Violations={format_metric(best_checkpoint['ppo']['sla_violation_percent'], '.2f', '%')} | "
+            f"Loss={format_metric(best_checkpoint['ppo']['mean_packet_loss_rate'], '.4f')}"
+        )
+        print(
+            f"    - Efficiency : Energy Savings={format_metric(best_checkpoint['ppo']['energy_savings_percent'], '.2f', '%')} vs OSPF Baseline"
+        )
+        promote_bundle(best_checkpoint["checkpoint_path"], best_dest_path)
+        print(f"    - Promoted best bundle to: {best_dest_path}")
+
+        deployed_path: Optional[str] = None
+        if primary_save_path:
+            os.makedirs(os.path.dirname(primary_save_path) or ".", exist_ok=True)
+            promote_bundle(best_dest_path, primary_save_path)
+            deployed_path = primary_save_path
+            print(f"[+] Primary deployment bundle updated: {primary_save_path}")
+
+        return {
+            "best_checkpoint": best_checkpoint,
+            "safe_checkpoint_count": len(safe_checkpoints),
+            "best_model_path": best_dest_path,
+            "primary_model_path": deployed_path,
+            "deployment_updated": bool(deployed_path),
+            "selection_status": "SAFE_CANDIDATE_PROMOTED",
+        }
+
+    print(
+        "\n[!] WARNING: Zero checkpoints met strict QoS/SLA criteria (SLA <= 5%, Loss <= 1.5%). "
+        "Unsafe final_model.zip will NOT be promoted to best_model.zip or primary deployment; "
+        "any pre-existing valid deployment bundle is preserved."
+    )
+    return {
+        "best_checkpoint": None,
+        "safe_checkpoint_count": 0,
+        "best_model_path": None,
+        "primary_model_path": None,
+        "deployment_updated": False,
+        "selection_status": "NO_QOS_SAFE_CHECKPOINT",
+    }
 
 
 def run_full_training(
@@ -332,21 +401,31 @@ def run_full_training(
     assert train_env.real_traffic_split == "train", "FATAL: real_traffic_split must be 'train'"
 
     # 3. Model Initialization / Resume from Checkpoint
+    # NOTE: On --resume, SB3 learn(..., reset_num_timesteps=False) preserves optimizer state
+    # and extends the LR-schedule horizon by remaining_steps; exact trajectory continuation
+    # is NOT claimed because environment/rollout RNG states are not serialized in SB3 archives.
     latest_ckpt = find_latest_checkpoint(output_dir) if resume else None
     remaining_steps = total_timesteps
+    policy_origin = "pure_ppo"
 
     if resume and latest_ckpt is not None:
         ckpt_path, ckpt_step = latest_ckpt
         print(f"\n[+] RESUMING FROM CHECKPOINT: {ckpt_path} (Completed {ckpt_step:,} steps)")
-        ckpt_meta = load_checkpoint_metadata(ckpt_path, required=False)
-        if ckpt_meta is not None:
-            validate_checkpoint_compatibility(
-                ckpt_meta,
-                env=train_env,
-                expected_algo="PPO",
-                expected_gamma=0.99,
-                check_reward_cfg=True,
+        ckpt_meta = verify_bundle(ckpt_path, require_metadata=True)
+        assert ckpt_meta is not None
+        validate_checkpoint_compatibility(
+            ckpt_meta,
+            env=train_env,
+            expected_algo="PPO",
+            expected_gamma=0.99,
+            check_reward_cfg=True,
+        )
+        if ckpt_meta.get("use_vec_normalize"):
+            raise ValueError(
+                f"Resumed Abilene checkpoint '{ckpt_path}' requires VecNormalize, "
+                "which is not enabled in run_full_training."
             )
+        policy_origin = str(ckpt_meta["policy_origin"])
         model = PPO.load(ckpt_path, env=train_env, device=target_device)
         if model.observation_space != train_env.observation_space or model.action_space != train_env.action_space:
             raise ValueError("Resumed checkpoint spaces do not match training environment spaces.")
@@ -407,6 +486,7 @@ def run_full_training(
         checkpoint_dir=output_dir,
         loader=loader,
         green_mode=green_mode,
+        policy_origin=policy_origin,
         verbose=1,
     )
 
@@ -415,54 +495,25 @@ def run_full_training(
         model.learn(total_timesteps=remaining_steps, callback=callback, reset_num_timesteps=(not resume))
     training_time_sec = time.perf_counter() - start_time
 
-    # 5. Save Final Model + sidecar metadata
+    # 5. Save Final Model Bundle (model + verified digest metadata)
     final_model_path = os.path.join(output_dir, "final_model.zip")
-    model.save(final_model_path)
-    _atomic_write_json(
-        checkpoint_metadata_path(final_model_path),
-        build_checkpoint_metadata(
-            algo="PPO",
-            env=train_env,
-            gamma=float(model.gamma),
-            policy_origin="pure_ppo",
-            use_vec_normalize=False,
-            norm_obs=False,
-            norm_reward=False,
-            num_timesteps=int(model.num_timesteps),
-        ),
+    final_meta = build_sb3_checkpoint_metadata(
+        model,
+        algo="PPO",
+        policy_origin=policy_origin,
+        env=train_env,
+        topology_type="abilene",
     )
-    print(f"\n[+] Final trained model saved to: {final_model_path}")
+    save_sb3_bundle(model, final_model_path, final_meta)
+    print(f"\n[+] Final trained bundle saved to: {final_model_path}")
 
-    # 6. Safety-First Best Checkpoint Selection (exclude undefined savings from ranking)
+    # 6. Safety-First Best Checkpoint Selection (never promote unsafe final_model.zip)
     val_records = callback.validation_records
-    safe_checkpoints = [
-        r for r in val_records
-        if r.get("is_qos_safe", False) and r.get("ppo", {}).get("energy_savings_percent") is not None
-    ]
-
-    best_checkpoint = None
-    best_dest_path = os.path.join(output_dir, "best_model.zip")
-    if safe_checkpoints:
-        best_checkpoint = max(safe_checkpoints, key=lambda r: float(r["ppo"]["energy_savings_percent"]))
-        print(f"\n[+] BEST CHECKPOINT SELECTED: Step {best_checkpoint['timestep']:,}")
-        print(
-            f"    - Safety     : SLA Violations={format_metric(best_checkpoint['ppo']['sla_violation_percent'], '.2f', '%')} | "
-            f"Loss={format_metric(best_checkpoint['ppo']['mean_packet_loss_rate'], '.4f')}"
-        )
-        print(f"    - Efficiency : Energy Savings={format_metric(best_checkpoint['ppo']['energy_savings_percent'], '.2f', '%')} vs OSPF Baseline")
-        shutil.copyfile(best_checkpoint["checkpoint_path"], best_dest_path)
-        print(f"    - Copied best model to: {best_dest_path}")
-        chosen_for_deployment = best_dest_path
-    else:
-        print("\n[*] No checkpoint strictly met SLA <= 5% and Loss <= 1.5%. Saving final model as active candidate.")
-        shutil.copyfile(final_model_path, best_dest_path)
-        chosen_for_deployment = final_model_path
-
-    # Deploy primary model for live simulation & web dashboard
-    if primary_save_path:
-        os.makedirs(os.path.dirname(primary_save_path), exist_ok=True)
-        shutil.copyfile(chosen_for_deployment, primary_save_path)
-        print(f"[+] Primary deployment model updated: {primary_save_path}")
+    selection = select_and_promote_safe_checkpoint(
+        val_records=val_records,
+        output_dir=output_dir,
+        primary_save_path=primary_save_path,
+    )
 
     # 7. Compile and Export Comprehensive Results
     report_data = {
@@ -472,12 +523,14 @@ def run_full_training(
         "overall_fps": round(remaining_steps / max(0.01, training_time_sec), 2),
         "training_history": callback.training_history,
         "validation_records": val_records,
-        "best_checkpoint": best_checkpoint,
-        "safe_checkpoint_count": len(safe_checkpoints),
+        "best_checkpoint": selection["best_checkpoint"],
+        "safe_checkpoint_count": selection["safe_checkpoint_count"],
         "total_checkpoints": len(val_records),
         "final_model_path": final_model_path,
-        "best_model_path": best_dest_path,
-        "primary_model_path": primary_save_path,
+        "best_model_path": selection["best_model_path"],
+        "primary_model_path": selection["primary_model_path"],
+        "deployment_updated": selection["deployment_updated"],
+        "selection_status": selection["selection_status"],
     }
 
     with open(results_file, "w", encoding="utf-8") as f:

@@ -21,8 +21,10 @@ from src.env.green_network_env import GreenNetworkEnv
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent
 from src.agents.live_trainer import (
+    DEFAULT_MODELS_DIR,
     LiveTrainingManager,
     LiveHeadToHeadArena,
+    resolve_existing_checkpoint,
     validate_algorithm,
     validate_learning_rate,
     validate_timesteps,
@@ -73,85 +75,103 @@ def resolve_result_file(filename: str, base_dir: Optional[Path] = None) -> Path:
 
 
 class SimulationEngine:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        models_dir: Optional[Path] = None,
+        allow_heuristic_fallback: bool = False,
+    ):
         # Default directly to Fat-Tree k=6 (9 Core, 36 Pod Switches, 54 Hosts) for DCN Green Routing
+        self.models_dir: Path = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
+        self.allow_heuristic_fallback: bool = bool(allow_heuristic_fallback)
         self.env = GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=1000)
         self.active_mode = "RL"
         self.manual_action = 7
         self.step_delay = 1.0
         self.clients = set()
-
-        # Check for trained k=6 model checkpoint
-        k6_model = None
-        candidate_paths = [
-            "models/ppo_green_agent_fattree_k6.zip",
-            "models/ppo_green_agent.zip"
-        ]
-        for p in candidate_paths:
-            if os.path.exists(p):
-                k6_model = p
-                break
-
-        if k6_model:
-            try:
-                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", model_path=k6_model)
-            except Exception:
-                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
-        else:
-            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
+        self.rl_agent: Optional[GreenRLAgent] = None
+        self._unloaded_reason: Optional[str] = None
 
         self.ospf_agent = OSPFBaselineAgent(env=self.env)
         self.heuristic_agent = StaticHeuristicAgent(env=self.env)
+        self._load_or_handle_missing_agent()
 
         self.last_obs, self.last_info = self.env.reset(seed=42)
         self.prev_active_cores = set(self.last_info.get("active_cores", []))
 
-    def reload_agent(self):
+    def _load_or_handle_missing_agent(self) -> None:
+        """Attempt strict checkpoint loading; fall back only if explicitly opted in."""
         try:
-            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO")
-        except Exception:
-            self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
+            self.reload_agent(allow_fallback=self.allow_heuristic_fallback)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            self.rl_agent = None
+            self._unloaded_reason = f"{type(exc).__name__}:{exc}"
+
+    def reload_agent(
+        self,
+        model_path: Optional[str] = None,
+        *,
+        algo: Optional[str] = None,
+        allow_fallback: bool = False,
+    ) -> Optional[GreenRLAgent]:
+        """Resolve and load a validated RL checkpoint for the active topology.
+
+        Never silently substitutes an untrained agent or heuristic; fallback activates
+        only when ``allow_fallback=True`` is explicitly passed.
+        """
+        topo = getattr(self.env, "topology_type", "fattree_k4")
         self.ospf_agent = OSPFBaselineAgent(env=self.env)
         self.heuristic_agent = StaticHeuristicAgent(env=self.env)
+        try:
+            resolved_path, resolved_algo = resolve_existing_checkpoint(
+                topo,
+                algo=algo,
+                explicit_path=model_path,
+                models_dir=self.models_dir,
+                confine_to_models_dir=True,
+            )
+            agent = GreenRLAgent(
+                env=self.env,
+                algo=resolved_algo,
+                model_path=str(resolved_path),
+                allow_heuristic_fallback=False,
+            )
+            self.rl_agent = agent
+            self._unloaded_reason = None
+            return agent
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            if allow_fallback:
+                fb = GreenRLAgent(
+                    env=self.env,
+                    algo=algo or "PPO",
+                    allow_heuristic_fallback=True,
+                    auto_load=False,
+                )
+                fb.fallback_reason = f"missing_or_incompatible_checkpoint:{type(exc).__name__}"
+                self.rl_agent = fb
+                self._unloaded_reason = None
+                return fb
+            raise
 
     def set_topology(self, topo_name: str):
         """Switches active simulation network topology (fattree_k4, fattree_k6, nsfnet, abilene)."""
-        is_abilene = "abilene" in topo_name.lower()
-        if is_abilene:
+        canonical = validate_topology(topo_name)
+        if canonical == "abilene":
             self.env = GreenNetworkEnv(
                 topology_type="abilene",
                 green_mode="link_level",
                 traffic_source="real",
                 real_traffic_split="val",
                 real_traffic_loop=True,
-                max_steps_per_episode=1000
+                max_steps_per_episode=1000,
             )
-            # Check for trained Abilene model checkpoints
-            abilene_model = None
-            candidate_paths = [
-                "models/ppo_green_agent_abilene.zip",
-                "models/abilene_full_training/best_model.zip",
-                "models/abilene_full_training/final_model.zip",
-                "models/ppo_green_agent.zip"
-            ]
-            for p in candidate_paths:
-                if os.path.exists(p):
-                    abilene_model = p
-                    break
-
-            if abilene_model:
-                try:
-                    self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", model_path=abilene_model)
-                except Exception:
-                    self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
-            else:
-                self.rl_agent = GreenRLAgent(env=self.env, algo="PPO", allow_heuristic_fallback=True, auto_load=False)
-
-            self.ospf_agent = OSPFBaselineAgent(env=self.env)
-            self.heuristic_agent = StaticHeuristicAgent(env=self.env)
         else:
-            self.env = GreenNetworkEnv(topology_type=topo_name, max_steps_per_episode=1000)
-            self.reload_agent()
+            self.env = GreenNetworkEnv(topology_type=canonical, max_steps_per_episode=1000)
+
+        self.rl_agent = None
+        self.ospf_agent = OSPFBaselineAgent(env=self.env)
+        self.heuristic_agent = StaticHeuristicAgent(env=self.env)
+        self._load_or_handle_missing_agent()
 
         self.last_obs, self.last_info = self.env.reset(seed=42)
         self.prev_active_cores = set(self.last_info.get("active_cores", []))
@@ -316,8 +336,13 @@ class SimulationEngine:
         }
 
     def trigger_step(self) -> Dict[str, Any]:
+        unloaded_rl_mode = False
         if self.active_mode == "RL":
-            action = self.rl_agent.predict(self.last_obs, deterministic=True)
+            if self.rl_agent is None:
+                unloaded_rl_mode = True
+                action = self.env.full_action
+            else:
+                action = self.rl_agent.predict(self.last_obs, deterministic=True)
         elif self.active_mode == "OSPF":
             action = self.ospf_agent.predict(self.last_obs)
         elif self.active_mode == "HEURISTIC":
@@ -329,21 +354,60 @@ class SimulationEngine:
         if terminated or truncated:
             self.last_obs, self.last_info = self.env.reset()
 
-        ai_speech = self.generate_ai_explanation(self.last_info, action)
+        if unloaded_rl_mode:
+            ai_speech = {
+                "title": "⚠️ RL Modeli Yüklü Değil",
+                "message": (
+                    "Bu topoloji için doğrulanmış bir RL modeli bulunamadı. Otomatik sezgisel "
+                    "yedek devre dışıdır; RL tasarruf metrikleri hesaplanmıyor."
+                ),
+                "type": "ospf",
+                "time": "--:--:--",
+                "active_cores": list(self.last_info.get("active_cores", [])),
+                "demand_mbps": int(self.last_info.get("total_demand_mbps", 0)),
+                "savings_pct": None,
+            }
+        else:
+            ai_speech = self.generate_ai_explanation(self.last_info, action)
+            if self.active_mode == "RL" and self.rl_agent is not None and self.rl_agent.fallback_active:
+                ai_speech["title"] = f"[Sezgisel Yedek] {ai_speech['title']}"
 
         payload = dict(self.last_info)
         payload["mode"] = self.active_mode
-        payload["reward"] = round(reward, 2)
+        payload["reward"] = None if unloaded_rl_mode else round(reward, 2)
         payload["burst_mode"] = getattr(self.env.traffic_gen, "burst_mode", False) if hasattr(self.env, "traffic_gen") else False
         payload["traffic_intensity"] = getattr(self.env.traffic_gen, "traffic_intensity", 1.0) if hasattr(self.env, "traffic_gen") else 1.0
         payload["ai_speech"] = ai_speech
         payload["topology_type"] = getattr(self.env, "topology_type", "fattree_k4")
         payload["is_link_level"] = getattr(self.env, "is_link_level", False)
-        if self.rl_agent is not None and hasattr(self.rl_agent, "get_policy_info"):
-            policy_info = self.rl_agent.get_policy_info()
+
+        policy_info = self.rl_agent.get_policy_info() if self.rl_agent is not None else None
+        rl_loaded = bool(policy_info and policy_info["rl_policy_loaded"])
+        payload["rl_policy_loaded"] = rl_loaded
+
+        if self.active_mode != "RL":
+            payload["active_policy_type"] = self.active_mode
+            payload["policy_origin"] = policy_info["policy_origin"] if policy_info else None
+            payload["fallback_active"] = False
+            payload["fallback_reason"] = None
+        elif policy_info is not None:
             payload["active_policy_type"] = policy_info["active_policy_type"]
+            payload["policy_origin"] = policy_info["policy_origin"]
             payload["fallback_active"] = policy_info["fallback_active"]
             payload["fallback_reason"] = policy_info["fallback_reason"]
+        else:
+            payload["active_policy_type"] = "UNLOADED"
+            payload["policy_origin"] = None
+            payload["fallback_active"] = False
+            payload["fallback_reason"] = self._unloaded_reason
+            payload["net_sleep_savings_w"] = None
+            payload["net_sleep_savings_percent"] = None
+            payload["energy_savings_percent"] = None
+            if isinstance(payload.get("carbon_metrics"), dict):
+                cm = dict(payload["carbon_metrics"])
+                cm["saved_carbon_vs_ospf_g_hr"] = None
+                cm["saved_carbon_daily_kg"] = None
+                payload["carbon_metrics"] = cm
 
         sleeping_links = set()
         if getattr(self.env, "is_link_level", False):
@@ -390,15 +454,14 @@ class SimulationEngine:
 sim_engine = SimulationEngine()
 training_manager = LiveTrainingManager()
 arena = LiveHeadToHeadArena()
-if os.path.exists("models/ppo_green_agent.zip"):
-    try:
-        arena.load_rl_agent("models/ppo_green_agent.zip")
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(
-            "[WARNING] Failed to preload default arena checkpoint 'models/ppo_green_agent.zip': "
-            f"{exc}. Arena RL agent remains unloaded (no silent fallback)."
-        )
-        arena.rl_agent = None
+try:
+    arena.load_rl_agent()
+except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    print(
+        "[WARNING] Failed to preload default arena checkpoint: "
+        f"{exc}. Arena RL agent remains unloaded (no silent fallback)."
+    )
+    arena.unload_rl_agent()
 
 
 @app.get("/")
@@ -531,11 +594,46 @@ def stop_live_training():
 @app.post("/api/train/apply")
 def apply_trained_model():
     try:
-        sim_engine.reload_agent()
-        topo = getattr(sim_engine.env, "topology_type", "fattree_k4")
-        arena.load_rl_agent()
-        algo = sim_engine.rl_agent.algo_name if sim_engine.rl_agent else "RL"
-        return {"status": "ok", "message": f"Eğitilen {algo} modeli ({topo}) aktif simülatöre ve test arenasına başarıyla yüklendi!"}
+        topo = validate_topology(getattr(sim_engine.env, "topology_type", "fattree_k4"))
+        models_dir = training_manager.models_dir
+        preferred_path: Optional[Path] = None
+        preferred_algo: Optional[str] = None
+        if (
+            training_manager.last_published_path is not None
+            and training_manager.last_published_topology == topo
+            and training_manager.last_published_path.is_file()
+        ):
+            preferred_path = training_manager.last_published_path
+            preferred_algo = training_manager.last_published_algo
+
+        ckpt_path, resolved_algo = resolve_existing_checkpoint(
+            topo,
+            algo=preferred_algo,
+            explicit_path=preferred_path,
+            models_dir=models_dir,
+            confine_to_models_dir=True,
+        )
+        sim_engine.models_dir = models_dir
+        sim_engine.reload_agent(model_path=str(ckpt_path), algo=resolved_algo, allow_fallback=False)
+        assert sim_engine.rl_agent is not None
+
+        arena.models_dir = models_dir
+        if topo != "abilene" and arena.topology_type != topo:
+            arena.set_topology(topo)
+        if arena.topology_type == topo:
+            arena.load_rl_agent(model_path=str(ckpt_path), algo=resolved_algo)
+
+        policy_type = sim_engine.rl_agent.active_policy_type
+        return {
+            "status": "ok",
+            "algo": resolved_algo,
+            "active_policy_type": policy_type,
+            "policy_origin": sim_engine.rl_agent.policy_origin,
+            "rl_policy_loaded": True,
+            "topology": topo,
+            "model": ckpt_path.name,
+            "message": f"Eğitilen {policy_type} modeli ({topo}) simülatöre ve test arenasına başarıyla yüklendi!",
+        }
     except Exception as e:
         return {"status": "error", "message": f"Model yüklenirken hata oluştu: {str(e)}"}
 

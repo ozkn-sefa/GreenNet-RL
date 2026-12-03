@@ -46,6 +46,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.env.green_network_env import GreenNetworkEnv
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
+from src.agents.checkpoint_bundle import (
+    build_sb3_checkpoint_metadata,
+    promote_bundle,
+    save_sb3_bundle,
+    vecnormalize_path,
+)
 
 # Fixed Validation Regimes (Strictly Isolated Seeds 60001-60004)
 VAL_REGIMES = [
@@ -223,13 +229,19 @@ class FatTreePilotCallback(BaseCallback):
 
     def _run_evaluation_and_checkpoint(self, step: int) -> None:
         ckpt_path = os.path.join(self.checkpoint_dir, f"checkpoint_step_{step}.zip")
-        self.model.save(ckpt_path)
-
-        vec_env = getattr(self.model, "get_vec_normalize_env", lambda: None)() or (self.training_env if isinstance(self.training_env, VecNormalize) else None)
-        vec_path = None
-        if vec_env is not None and hasattr(vec_env, "save"):
-            vec_path = os.path.join(self.checkpoint_dir, f"checkpoint_step_{step}_vecnormalize.pkl")
-            vec_env.save(vec_path)
+        vec_env = getattr(self.model, "get_vec_normalize_env", lambda: None)() or (
+            self.training_env if isinstance(self.training_env, VecNormalize) else None
+        )
+        active_vec = vec_env if (vec_env is not None and hasattr(vec_env, "save")) else None
+        metadata = build_sb3_checkpoint_metadata(
+            self.model,
+            algo="PPO",
+            policy_origin="pure_ppo",
+            env=self.training_env,
+            topology_type="fattree_k4",
+        )
+        save_sb3_bundle(self.model, ckpt_path, metadata, vec_env=active_vec)
+        vec_path = vecnormalize_path(ckpt_path) if active_vec is not None else None
 
         # Baseline agents
         ref_env = GreenNetworkEnv(topology_type="fattree_k4", k=4)
@@ -451,12 +463,18 @@ def train_pilot(
     total_duration = time.time() - start_time
     print(f"\n[DONE] Training finished in {total_duration:.2f}s ({total_duration/60:.2f} min)")
 
-    # Save final model & VecNormalize stats
+    # Save final model bundle (model + optional VecNormalize + verified digest metadata)
     final_path = os.path.join(checkpoint_dir, "final_model.zip")
-    model.save(final_path)
     vec_env = model.get_vec_normalize_env()
-    if vec_env is not None and hasattr(vec_env, "save"):
-        vec_env.save(os.path.join(checkpoint_dir, "final_model_vecnormalize.pkl"))
+    active_vec = vec_env if (vec_env is not None and hasattr(vec_env, "save")) else None
+    final_meta = build_sb3_checkpoint_metadata(
+        model,
+        algo="PPO",
+        policy_origin="pure_ppo",
+        env=train_env,
+        topology_type="fattree_k4",
+    )
+    save_sb3_bundle(model, final_path, final_meta, vec_env=active_vec)
 
     # Find best model strictly meeting safety criteria
     val_records = callback.validation_records
@@ -466,10 +484,7 @@ def train_pilot(
         # Choose best among safe checkpoints by energy saving
         best_ckpt = max(safe_checkpoints, key=lambda r: r["overall"]["overall_saving_percent"])
         best_path = os.path.join(checkpoint_dir, "best_model.zip")
-        shutil.copyfile(best_ckpt["checkpoint_file"], best_path)
-        best_vec = os.path.join(checkpoint_dir, f"checkpoint_step_{best_ckpt['step']}_vecnormalize.pkl")
-        if os.path.exists(best_vec):
-            shutil.copyfile(best_vec, os.path.join(checkpoint_dir, "best_model_vecnormalize.pkl"))
+        promote_bundle(best_ckpt["checkpoint_file"], best_path)
         print(f"\n[SUCCESS] Best safe checkpoint selected: Step {best_ckpt['step']} (Saving: {best_ckpt['overall']['overall_saving_percent']}%, SLA breach: {best_ckpt['overall']['overall_sla_violation_rate_percent']}%, Loss: {best_ckpt['overall']['overall_mean_loss_percent']}%)")
         best_step = best_ckpt["step"]
     else:

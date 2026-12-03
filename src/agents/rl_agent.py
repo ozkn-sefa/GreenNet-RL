@@ -4,192 +4,54 @@ Provides automated training, checkpointing, topology-aware inference,
 and dynamic elastic green policy fallback for SDN networks.
 """
 
-import json
 import logging
 import math
 import os
 from pathlib import Path
-import tempfile
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 import gymnasium as gym
 from stable_baselines3 import PPO, DQN
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv, VecEnvWrapper, VecNormalize
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 import numpy as np
 import torch
 import torch.nn as nn
 
+from src.agents.checkpoint_bundle import (
+    METADATA_SCHEMA_VERSION as CHECKPOINT_METADATA_SCHEMA_VERSION,
+    BundlePublicationRecoveredError,
+    BundlePublicationRollbackError,
+    CheckpointBundleError,
+    build_checkpoint_metadata,
+    build_sb3_checkpoint_metadata,
+    checkpoint_metadata_path,
+    load_checkpoint_metadata,
+    promote_bundle,
+    reject_untrusted_legacy_sidecars,
+    replay_buffer_path,
+    save_sb3_bundle,
+    unwrap_base_env,
+    validate_checkpoint_compatibility,
+    validate_vecnormalize_state,
+    vecnormalize_path,
+    verify_bundle,
+)
+
 logger = logging.getLogger(__name__)
 
-CHECKPOINT_METADATA_SCHEMA_VERSION: int = 1
 
-
-def unwrap_base_env(env: Any) -> Any:
-    """Safely unwrap VecEnvWrapper, DummyVecEnv, and Gymnasium wrappers to the base env."""
-    curr = env
-    visited: set[int] = set()
-    while curr is not None and id(curr) not in visited:
-        visited.add(id(curr))
-        if isinstance(curr, VecEnvWrapper):
-            curr = curr.venv
-        elif isinstance(curr, DummyVecEnv) and getattr(curr, "envs", None):
-            curr = curr.envs[0]
-        elif hasattr(curr, "env"):
-            curr = curr.env
-        else:
-            break
-    return curr
-
-
-def checkpoint_metadata_path(model_path: str) -> str:
-    """Return sidecar metadata JSON path corresponding to a ``.zip`` checkpoint."""
-    p = Path(model_path)
-    return str(p.with_name(f"{p.stem}_metadata.json"))
-
-
-def vecnormalize_path(model_path: str) -> str:
-    """Return sidecar VecNormalize pickle path corresponding to a ``.zip`` checkpoint."""
-    p = Path(model_path)
-    return str(p.with_name(f"{p.stem}_vecnormalize.pkl"))
-
-
-def replay_buffer_path(model_path: str) -> str:
-    """Return sidecar DQN replay buffer path corresponding to a ``.zip`` checkpoint."""
-    p = Path(model_path)
-    return str(p.with_name(f"{p.stem}_replay_buffer.pkl"))
-
-
-def _atomic_write_json(target_path: str, payload: Dict[str, Any]) -> None:
-    """Atomically persist JSON metadata via a sibling temporary file and ``os.replace``."""
-    target = Path(target_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        dir=str(target.parent),
-        prefix=f".{target.stem}.",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
-            f.flush()
-        os.replace(tmp_path, str(target))
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def build_checkpoint_metadata(
-    *,
-    algo: str,
-    env: Any,
-    gamma: float,
-    policy_origin: str,
-    use_vec_normalize: bool,
-    norm_obs: bool,
-    norm_reward: bool,
-    num_timesteps: int,
-    has_replay_buffer: bool = False,
-) -> Dict[str, Any]:
-    """Build explicit checkpoint metadata for strict load and resume validation."""
-    base_env = unwrap_base_env(env)
-    obs_shape = list(getattr(base_env.observation_space, "shape", ()))
-    action_n = int(getattr(base_env.action_space, "n", 0))
-    return {
-        "schema_version": CHECKPOINT_METADATA_SCHEMA_VERSION,
-        "algo": str(algo).upper(),
-        "topology_type": str(getattr(base_env, "topology_type", "unknown")),
-        "green_mode": str(getattr(base_env, "green_mode", "switch_sleep")),
-        "policy_origin": str(policy_origin),
-        "observation_space_shape": obs_shape,
-        "action_space_n": action_n,
-        "gamma": float(gamma),
-        "reward_scale": float(getattr(base_env, "reward_scale", 1.0)),
-        "reward_cfg": dict(getattr(base_env, "reward_cfg", {})),
-        "use_vec_normalize": bool(use_vec_normalize),
-        "norm_obs": bool(norm_obs),
-        "norm_reward": bool(norm_reward),
-        "num_timesteps": int(num_timesteps),
-        "has_replay_buffer": bool(has_replay_buffer),
-    }
-
-
-def load_checkpoint_metadata(model_path: str, required: bool = False) -> Optional[Dict[str, Any]]:
-    """Load checkpoint sidecar metadata without fabricating missing fields."""
-    meta_path = checkpoint_metadata_path(model_path)
-    if not os.path.exists(meta_path):
-        if required:
-            raise FileNotFoundError(
-                f"Required checkpoint metadata not found: {meta_path}. "
-                "Cannot fabricate missing metadata for strict resume."
-            )
-        return None
-    with open(meta_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict) or "algo" not in data:
-        raise ValueError(f"Malformed checkpoint metadata in {meta_path}.")
-    return data
-
-
-def validate_checkpoint_compatibility(
-    metadata: Dict[str, Any],
-    *,
-    env: Any,
-    expected_algo: Optional[str] = None,
-    expected_gamma: Optional[float] = None,
-    check_reward_cfg: bool = False,
-) -> None:
-    """Validate checkpoint metadata against target environment and training configuration."""
-    base_env = unwrap_base_env(env)
-    ckpt_algo = str(metadata.get("algo", "")).upper()
-    if expected_algo is not None and ckpt_algo != str(expected_algo).upper():
-        raise ValueError(
-            f"Checkpoint algorithm mismatch: expected '{expected_algo.upper()}', got '{ckpt_algo}'."
-        )
-
-    ckpt_topo = metadata.get("topology_type")
-    env_topo = getattr(base_env, "topology_type", None)
-    if ckpt_topo is not None and env_topo is not None and str(ckpt_topo) != str(env_topo):
-        raise ValueError(
-            f"Checkpoint topology mismatch: expected '{env_topo}', got '{ckpt_topo}'."
-        )
-
-    ckpt_obs = metadata.get("observation_space_shape")
-    env_obs = list(getattr(base_env.observation_space, "shape", ()))
-    if ckpt_obs is not None and list(ckpt_obs) != env_obs:
-        raise ValueError(
-            f"Checkpoint observation space mismatch: expected {env_obs}, got {ckpt_obs}."
-        )
-
-    ckpt_act = metadata.get("action_space_n")
-    env_act = int(getattr(base_env.action_space, "n", 0))
-    if ckpt_act is not None and int(ckpt_act) != env_act:
-        raise ValueError(
-            f"Checkpoint action space mismatch: expected Discrete({env_act}), got Discrete({ckpt_act})."
-        )
-
-    if expected_gamma is not None and metadata.get("gamma") is not None:
-        if abs(float(metadata["gamma"]) - float(expected_gamma)) > 1e-9:
-            raise ValueError(
-                f"Checkpoint discount factor gamma mismatch: expected {expected_gamma}, got {metadata['gamma']}."
-            )
-
-    if check_reward_cfg:
-        ckpt_rcfg = metadata.get("reward_cfg")
-        env_rcfg = getattr(base_env, "reward_cfg", None)
-        if ckpt_rcfg is not None and env_rcfg is not None and dict(ckpt_rcfg) != dict(env_rcfg):
-            raise ValueError(
-                f"Checkpoint reward_cfg mismatch: expected {env_rcfg}, got {ckpt_rcfg}."
-            )
-        ckpt_scale = metadata.get("reward_scale")
-        env_scale = getattr(base_env, "reward_scale", None)
-        if ckpt_scale is not None and env_scale is not None and abs(float(ckpt_scale) - float(env_scale)) > 1e-9:
-            raise ValueError(
-                f"Checkpoint reward_scale mismatch: expected {env_scale}, got {ckpt_scale}."
-            )
+def _policy_type_for_origin(algo_name: str, policy_origin: str) -> str:
+    """Map an algorithm and provenance label to a truthful active_policy_type."""
+    if policy_origin == "experimental_bc_ppo_hybrid":
+        return "EXPERIMENTAL_BC_PPO"
+    if policy_origin == "unknown_legacy":
+        return f"LEGACY_{algo_name}"
+    if policy_origin == "heuristic_fallback":
+        return "HEURISTIC_FALLBACK"
+    if policy_origin == "uninitialized":
+        return "UNINITIALIZED"
+    return algo_name
 
 
 class GreenDCNFeaturesExtractor(BaseFeaturesExtractor):
@@ -287,6 +149,15 @@ class GreenRLAgent:
         allow_heuristic_fallback: bool = False,
         auto_load: bool = False,
     ):
+        """Initialize a PPO or DQN GreenRLAgent wrapper with explicit model loading and normalization.
+
+        Note on RNG behavior (RL-06):
+            Stable-Baselines3 ``PPO(..., seed=...)`` and ``DQN(..., seed=...)`` constructors
+            internally invoke ``sb3.common.utils.set_random_seed(seed)``, which seeds global
+            Python ``random``, NumPy ``np.random``, and PyTorch ``torch`` RNG states at model
+            initialization time. Environment resets/steps and validation callbacks use isolated
+            local RNGs and do not mutate global RNG state.
+        """
         self.use_shield = use_shield  # False => raw policy output (used for unbiased benchmarking)
         self.algo_name = str(algo).strip().upper()
         if self.algo_name not in {"PPO", "DQN"}:
@@ -364,13 +235,19 @@ class GreenRLAgent:
                 self.load(resolved)
             else:
                 self._init_model(self.learning_rate, self.seed)
+                if self.allow_heuristic_fallback:
+                    self._mark_opt_in_fallback("no_checkpoint_configured")
         else:
             self._init_model(self.learning_rate, self.seed)
+            if self.allow_heuristic_fallback:
+                self._mark_opt_in_fallback("no_checkpoint_configured")
 
     def get_policy_info(self) -> Dict[str, Any]:
-        """Return explicit active policy identity and fallback telemetry."""
+        """Return explicit active policy identity, provenance, and fallback telemetry."""
+        rl_loaded = bool(self.is_trained and self.model is not None and not self.fallback_active)
         return {
             "algo_name": self.algo_name,
+            "rl_policy_loaded": rl_loaded,
             "active_policy_type": self.active_policy_type,
             "policy_origin": self.policy_origin,
             "is_trained": self.is_trained,
@@ -401,6 +278,11 @@ class GreenRLAgent:
         return None
 
     def _init_model(self, lr: float, seed: int):
+        """Instantiate a fresh SB3 PPO or DQN model with a fresh optimizer and requested LR.
+
+        Note: SB3's model constructor calls ``set_random_seed(seed)`` which mutates global
+        Python, NumPy, and PyTorch RNG state once at model construction time.
+        """
         base_env = self._get_base_env()
         core_switches = getattr(base_env, "core_switches", [])
         policy_kwargs = dict(net_arch=dict(pi=[128, 128], vf=[128, 128]))
@@ -455,39 +337,37 @@ class GreenRLAgent:
         self.fallback_reason = None
 
     def save_checkpoint(self, save_path: str, *, save_replay_buffer: bool = False) -> Dict[str, Any]:
-        """Save model weights, optional VecNormalize statistics, and sidecar metadata atomically."""
+        """Stage, publish with rollback, and verify the complete checkpoint bundle.
+
+        Publishes the SB3 archive, optional VecNormalize statistics, optional DQN replay
+        buffer, and SHA-256 digest metadata while removing obsolete sidecars. This does
+        not provide multi-file OS crash atomicity, but ensures partial/mixed bundles fail
+        closed on load.
+        """
         if self.model is None:
             raise RuntimeError("Cannot save checkpoint: no RL model is initialized.")
         target = Path(save_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        self.model.save(str(target))
-
         vec_env = (
             getattr(self.model, "get_vec_normalize_env", lambda: None)()
             or (self.env if isinstance(self.env, VecNormalize) else self._vec_normalize_env)
         )
-        has_vec = vec_env is not None and hasattr(vec_env, "save")
-        if has_vec:
-            vec_env.save(vecnormalize_path(str(target)))
-
-        has_rb = False
-        if save_replay_buffer and isinstance(self.model, DQN) and hasattr(self.model, "save_replay_buffer"):
-            self.model.save_replay_buffer(replay_buffer_path(str(target)))
-            has_rb = True
-
-        metadata = build_checkpoint_metadata(
-            algo=self.algo_name,
-            env=self.env,
-            gamma=float(getattr(self.model, "gamma", self.gamma)),
-            policy_origin=self.policy_origin,
-            use_vec_normalize=has_vec,
-            norm_obs=bool(getattr(vec_env, "norm_obs", False)) if has_vec else False,
-            norm_reward=bool(getattr(vec_env, "norm_reward", False)) if has_vec else False,
-            num_timesteps=int(getattr(self.model, "num_timesteps", 0)),
-            has_replay_buffer=has_rb,
+        active_vec = vec_env if (vec_env is not None and hasattr(vec_env, "save")) else None
+        include_rb = bool(
+            save_replay_buffer and isinstance(self.model, DQN) and hasattr(self.model, "save_replay_buffer")
         )
-        _atomic_write_json(checkpoint_metadata_path(str(target)), metadata)
-        return metadata
+        metadata = build_sb3_checkpoint_metadata(
+            self.model,
+            algo=self.algo_name,
+            policy_origin=self.policy_origin,
+            env=self.env,
+        )
+        return save_sb3_bundle(
+            self.model,
+            target,
+            metadata,
+            vec_env=active_vec,
+            save_replay_buffer=include_rb,
+        )
 
     def train(
         self,
@@ -513,8 +393,9 @@ class GreenRLAgent:
         self.model.learn(total_timesteps=total_timesteps, reset_num_timesteps=reset_num_timesteps)
 
         self.is_trained = True
-        self.policy_origin = f"pure_{self.algo_name.lower()}"
-        self.active_policy_type = self.algo_name
+        if self.policy_origin not in {"experimental_bc_ppo_hybrid", "unknown_legacy"}:
+            self.policy_origin = f"pure_{self.algo_name.lower()}"
+        self.active_policy_type = _policy_type_for_origin(self.algo_name, self.policy_origin)
         self.fallback_active = False
         self.fallback_reason = None
 
@@ -531,25 +412,42 @@ class GreenRLAgent:
         mode: str = "continue",
         save_replay_buffer: bool = False,
     ) -> Dict[str, Any]:
-        """Resume or warm-start training from a validated checkpoint (RL-07).
+        """Resume or warm-start training from a validated checkpoint bundle (RL-07).
 
         Modes:
-          - ``"continue"``: validates algorithm, topology, spaces, gamma, reward_cfg, and
-            required VecNormalize state; preserves optimizer state and calls
-            ``learn(..., reset_num_timesteps=False)``.
-            NOTE: Exact trajectory continuation is NOT claimed because environment/rollout
-            RNG states are not serialized in SB3 zip checkpoints. For DQN, replay buffer
-            is restored only when a matching replay buffer file exists.
-          - ``"warm_start"``: validates spaces/algorithm/topology and loads weights with
-            ``reset_num_timesteps=True``.
+          - ``"continue"``:
+              Requires a verified checkpoint bundle (``require_metadata=True``) and validates
+              algorithm, topology, ``green_mode``, spaces, ``gamma``, ``reward_cfg``,
+              ``reward_scale``, and normalization state before training.
+              Preserves optimizer state, ``num_timesteps`` progression (``reset_num_timesteps=False``),
+              and ``VecNormalize`` running statistics (with saved training flags restored).
+              For ``DQN``, a matching SHA-256-verified replay buffer in the bundle is REQUIRED
+              and validated against environment spaces before training.
+              Schedule semantics: SB3 ``learn(total_timesteps=additional_timesteps,
+              reset_num_timesteps=False)`` extends ``_total_timesteps = num_timesteps + additional_timesteps``
+              and recomputes ``progress_remaining`` (LR and DQN exploration schedules) over
+              the extended horizon. Exact uninterrupted trajectory continuation is NOT claimed
+              because environment and rollout RNG states are not serialized in SB3 archives.
+          - ``"warm_start"``:
+              Validates bundle integrity (when metadata exists; rejects untrusted sidecars on
+              legacy archives) and algorithm/topology/``green_mode``/space compatibility.
+              Transfers compatible policy weights into a fresh model with a fresh optimizer,
+              the agent's requested ``self.learning_rate`` and ``self.gamma``, reset timestep
+              counter (``reset_num_timesteps=True``), and for ``DQN`` a fresh empty replay buffer.
+              Normalization semantics: if the source bundle used ``VecNormalize``, its verified
+              normalization statistics are restored in training mode so transferred weights
+              receive consistently scaled observations; otherwise normalization is kept off.
+              Preserves hybrid/legacy ``policy_origin`` provenance from the source checkpoint.
         """
         if mode not in {"continue", "warm_start"}:
             raise ValueError(f"Unsupported resume mode '{mode}'. Expected 'continue' or 'warm_start'.")
         if additional_timesteps < 1:
             raise ValueError(f"additional_timesteps must be positive, got {additional_timesteps!r}.")
 
-        metadata = load_checkpoint_metadata(checkpoint_path, required=(mode == "continue"))
-        if metadata is not None:
+        metadata = verify_bundle(checkpoint_path, require_metadata=(mode == "continue"))
+        if metadata is None:
+            reject_untrusted_legacy_sidecars(checkpoint_path)
+        else:
             validate_checkpoint_compatibility(
                 metadata,
                 env=self.env,
@@ -558,18 +456,94 @@ class GreenRLAgent:
                 check_reward_cfg=(mode == "continue"),
             )
 
-        self.load(checkpoint_path, for_training=True, strict_metadata=(mode == "continue"))
-        if mode == "continue" and isinstance(self.model, DQN):
-            rb_path = replay_buffer_path(checkpoint_path)
-            if metadata is not None and metadata.get("has_replay_buffer"):
+        base_env = self._get_base_env()
+        if mode == "continue":
+            assert metadata is not None
+            if self.algo_name == "DQN" and not metadata.get("has_replay_buffer", False):
+                raise ValueError(
+                    "DQN continuation (mode='continue') requires a verified replay buffer in the "
+                    "checkpoint bundle (save with save_replay_buffer=True). Use mode='warm_start' "
+                    "to transfer DQN weights into a fresh replay buffer."
+                )
+
+            self.load(checkpoint_path, for_training=True, strict_metadata=True)
+            if isinstance(self.model, DQN):
+                rb_path = replay_buffer_path(checkpoint_path)
                 if not os.path.exists(rb_path):
                     raise FileNotFoundError(f"Required DQN replay buffer missing: {rb_path}")
                 self.model.load_replay_buffer(rb_path)
+                rb = getattr(self.model, "replay_buffer", None)
+                if rb is None:
+                    raise ValueError("DQN replay buffer failed to initialize on continuation load.")
+                if rb.observation_space != base_env.observation_space or rb.action_space != base_env.action_space:
+                    raise ValueError(
+                        "Loaded DQN replay buffer spaces do not match environment spaces."
+                    )
+
+            return self.train(
+                total_timesteps=additional_timesteps,
+                save_path=save_path,
+                reset_num_timesteps=False,
+                save_replay_buffer=save_replay_buffer,
+            )
+
+        # mode == "warm_start": transfer compatible policy weights into a fresh model & optimizer.
+        requires_vec = bool(metadata["use_vec_normalize"]) if metadata is not None else False
+        if requires_vec:
+            assert metadata is not None
+            vec_path = vecnormalize_path(checkpoint_path)
+            base_inner = self.env.venv if isinstance(self.env, VecNormalize) else self.env
+            if not isinstance(base_inner, DummyVecEnv):
+                base_inner = DummyVecEnv([lambda e=base_inner: e])
+            loaded_vec = VecNormalize.load(vec_path, base_inner)
+            validate_vecnormalize_state(loaded_vec, metadata, base_env.observation_space)
+            loaded_vec.training = True
+            loaded_vec.norm_obs = bool(metadata["norm_obs"])
+            loaded_vec.norm_reward = bool(metadata["norm_reward"])
+            self.env = loaded_vec
+            self._vec_normalize_env = loaded_vec
+            self.use_vec_normalize = True
+            self.norm_obs = bool(metadata["norm_obs"])
+            self.norm_reward = bool(metadata["norm_reward"])
+        elif isinstance(self.env, VecNormalize):
+            self.env = self.env.venv
+            self._vec_normalize_env = None
+            self.use_vec_normalize = False
+            self.norm_obs = False
+            self.norm_reward = False
+
+        loader_cls = PPO if self.algo_name == "PPO" else DQN
+        source_model = loader_cls.load(checkpoint_path, env=None, device=self.device)
+        if source_model.observation_space != base_env.observation_space:
+            raise ValueError(
+                f"Warm-start model observation_space {source_model.observation_space} "
+                f"does not match environment {base_env.observation_space}."
+            )
+        if source_model.action_space != base_env.action_space:
+            raise ValueError(
+                f"Warm-start model action_space {source_model.action_space} "
+                f"does not match environment {base_env.action_space}."
+            )
+
+        # Fresh model -> fresh optimizer, requested self.learning_rate, fresh DQN replay buffer, num_timesteps=0.
+        self._init_model(self.learning_rate, self.seed)
+        assert self.model is not None
+        try:
+            self.model.policy.load_state_dict(source_model.policy.state_dict(), strict=True)
+        except Exception as exc:
+            raise ValueError(
+                f"Warm-start policy architecture mismatch when transferring weights from '{checkpoint_path}': {exc}"
+            ) from exc
+
+        # Preserve hybrid/legacy provenance across warm-start training.
+        source_origin = str(metadata["policy_origin"]) if metadata is not None else "unknown_legacy"
+        self.policy_origin = source_origin
+        self.active_policy_type = _policy_type_for_origin(self.algo_name, self.policy_origin)
 
         return self.train(
             total_timesteps=additional_timesteps,
             save_path=save_path,
-            reset_num_timesteps=(mode != "continue"),
+            reset_num_timesteps=True,
             save_replay_buffer=save_replay_buffer,
         )
 
@@ -777,6 +751,14 @@ class GreenRLAgent:
         self.last_predicted_action = int(action)
         return int(action)
 
+    def _mark_opt_in_fallback(self, reason: str) -> None:
+        """Tag an uninitialized opt-in fallback agent truthfully while retaining self.model for train()."""
+        self.is_trained = False
+        self.policy_origin = "heuristic_fallback"
+        self.active_policy_type = "HEURISTIC_FALLBACK"
+        self.fallback_active = True
+        self.fallback_reason = reason
+
     def _activate_explicit_fallback(self, reason: str) -> None:
         self.model = None
         self.is_trained = False
@@ -800,8 +782,12 @@ class GreenRLAgent:
             raise FileNotFoundError(f"Checkpoint file not found: {model_path}")
 
         try:
-            metadata = load_checkpoint_metadata(model_path, required=strict_metadata)
-            if metadata is not None:
+            metadata = verify_bundle(model_path, require_metadata=strict_metadata)
+            if metadata is None:
+                # Legacy archive without metadata: never trust unverified sidecars.
+                reject_untrusted_legacy_sidecars(model_path)
+                requires_vec = False
+            else:
                 validate_checkpoint_compatibility(
                     metadata,
                     env=self.env,
@@ -809,35 +795,40 @@ class GreenRLAgent:
                     expected_gamma=self.gamma if for_training else None,
                     check_reward_cfg=for_training,
                 )
+                requires_vec = bool(metadata["use_vec_normalize"])
 
-            vec_path = vecnormalize_path(model_path)
-            requires_vec = bool(metadata.get("use_vec_normalize", False)) if metadata is not None else False
-            if requires_vec and not os.path.exists(vec_path):
-                raise FileNotFoundError(
-                    f"Checkpoint metadata requires VecNormalize state at '{vec_path}', but file is missing."
-                )
-
-            if os.path.exists(vec_path):
+            base_env = self._get_base_env()
+            if requires_vec:
+                assert metadata is not None
+                vec_path = vecnormalize_path(model_path)
                 base_inner = self.env.venv if isinstance(self.env, VecNormalize) else self.env
                 if not isinstance(base_inner, DummyVecEnv):
                     base_inner = DummyVecEnv([lambda e=base_inner: e])
                 loaded_vec = VecNormalize.load(vec_path, base_inner)
-                loaded_vec.training = bool(for_training)
-                loaded_vec.norm_reward = bool(for_training and loaded_vec.norm_reward)
+                validate_vecnormalize_state(loaded_vec, metadata, base_env.observation_space)
+                if for_training:
+                    loaded_vec.training = True
+                    loaded_vec.norm_obs = bool(metadata["norm_obs"])
+                    loaded_vec.norm_reward = bool(metadata["norm_reward"])
+                else:
+                    loaded_vec.training = False
+                    loaded_vec.norm_reward = False
                 self.env = loaded_vec
                 self._vec_normalize_env = loaded_vec
                 self.use_vec_normalize = True
-                self.norm_obs = bool(loaded_vec.norm_obs)
-            elif not requires_vec and isinstance(self.env, VecNormalize) and not for_training:
-                # Do not silently normalize observations for a model trained without VecNormalize.
+                self.norm_obs = bool(metadata["norm_obs"])
+                self.norm_reward = bool(metadata["norm_reward"])
+            elif isinstance(self.env, VecNormalize):
+                # Metadata (or legacy absence) dictates no normalization; never silently normalize.
                 self.env = self.env.venv
                 self._vec_normalize_env = None
                 self.use_vec_normalize = False
+                self.norm_obs = False
+                self.norm_reward = False
 
             loader_cls = PPO if self.algo_name == "PPO" else DQN
             loaded_model = loader_cls.load(model_path, env=self.env, device=self.device)
 
-            base_env = self._get_base_env()
             if loaded_model.observation_space != base_env.observation_space:
                 raise ValueError(
                     f"Loaded model observation_space {loaded_model.observation_space} "
@@ -851,12 +842,8 @@ class GreenRLAgent:
 
             self.model = loaded_model
             self.is_trained = True
-            self.policy_origin = (
-                str(metadata.get("policy_origin", f"loaded_{self.algo_name.lower()}"))
-                if metadata is not None
-                else f"loaded_{self.algo_name.lower()}"
-            )
-            self.active_policy_type = self.algo_name
+            self.policy_origin = str(metadata["policy_origin"]) if metadata is not None else "unknown_legacy"
+            self.active_policy_type = _policy_type_for_origin(self.algo_name, self.policy_origin)
             self.fallback_active = False
             self.fallback_reason = None
         except Exception as exc:

@@ -332,3 +332,529 @@ def test_reward_function_counterfactuals_zero_traffic_and_invalid_config():
     _, r_z, _, _, info_z = env_z.step(7, external_demands=[])
     assert np.isfinite(r_z)
     assert all(np.isfinite(v) for v in info_z["reward_components"].values())
+
+
+# ---------------------------------------------------------------------------
+# REV-05 024-B: green_mode mismatch, provenance, unloaded arena, API/CLI & safe selection
+# ---------------------------------------------------------------------------
+def test_equal_shape_green_mode_mismatch_rejected(tmp_path: Path):
+    """024-B (C5). Abilene switch_sleep and link_level share (34,)/Discrete(8) spaces yet reject cross-loading."""
+    env_sw = GreenNetworkEnv(
+        topology_type="abilene",
+        green_mode="switch_sleep",
+        traffic_source="synthetic",
+        max_steps_per_episode=16,
+        training_mode=True,
+    )
+    env_ll = GreenNetworkEnv(
+        topology_type="abilene",
+        green_mode="link_level",
+        traffic_source="synthetic",
+        max_steps_per_episode=16,
+        training_mode=False,
+    )
+    assert env_sw.observation_space == env_ll.observation_space
+    assert env_sw.action_space == env_ll.action_space
+
+    ckpt_sw = str(tmp_path / "abilene_switch_sleep.zip")
+    GreenRLAgent(env=env_sw, algo="PPO", device="cpu", seed=42).train(total_timesteps=256, save_path=ckpt_sw)
+
+    with pytest.raises(ValueError, match="green_mode mismatch"):
+        GreenRLAgent(env=env_ll, algo="PPO", model_path=ckpt_sw, device="cpu")
+
+
+def test_hybrid_bc_and_legacy_provenance_preserved_across_save_load_and_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """024-B (C6). Experimental BC/PPO and unknown legacy policies never silently become pure_ppo/PPO."""
+    env_k6 = GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=16, training_mode=True)
+    hybrid = GreenRLAgent(env=env_k6, algo="PPO", device="cpu", seed=42)
+    # Stub heavy 250-epoch BC loop with a single deterministic weight perturbation to test provenance lifecycle fast.
+    monkeypatch.setattr(hybrid, "_consolidate_k6_policy", lambda: None)
+
+    hyb_ckpt = str(tmp_path / "k6_hybrid.zip")
+    hybrid.consolidate_k6_policy_experimental(save_path=hyb_ckpt)
+    assert hybrid.policy_origin == "experimental_bc_ppo_hybrid"
+    assert hybrid.active_policy_type == "EXPERIMENTAL_BC_PPO"
+
+    reloaded_hyb = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=16, training_mode=True),
+        algo="PPO",
+        model_path=hyb_ckpt,
+        device="cpu",
+    )
+    assert reloaded_hyb.policy_origin == "experimental_bc_ppo_hybrid"
+    assert reloaded_hyb.active_policy_type == "EXPERIMENTAL_BC_PPO"
+    assert reloaded_hyb.get_policy_info()["rl_policy_loaded"] is True
+
+    # Further RL training on a hybrid policy must preserve its hybrid provenance.
+    hyb_ckpt2 = str(tmp_path / "k6_hybrid_continued.zip")
+    meta_cont = reloaded_hyb.train(total_timesteps=256, save_path=hyb_ckpt2, reset_num_timesteps=False)
+    assert meta_cont["policy_origin"] == "experimental_bc_ppo_hybrid"
+    assert reloaded_hyb.policy_origin == "experimental_bc_ppo_hybrid"
+    assert reloaded_hyb.active_policy_type == "EXPERIMENTAL_BC_PPO"
+
+    # Legacy metadata-less archive must keep unknown_legacy provenance across load and further training.
+    legacy_zip = str(tmp_path / "legacy_untagged.zip")
+    env_k4 = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=16, training_mode=True)
+    raw_agent = GreenRLAgent(env=env_k4, algo="PPO", device="cpu", seed=7)
+    raw_agent.model.save(legacy_zip)
+
+    loaded_legacy = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=16, training_mode=True),
+        algo="PPO",
+        model_path=legacy_zip,
+        device="cpu",
+    )
+    assert loaded_legacy.policy_origin == "unknown_legacy"
+    assert loaded_legacy.active_policy_type == "LEGACY_PPO"
+
+    leg_ckpt2 = str(tmp_path / "legacy_retrained.zip")
+    meta_leg = loaded_legacy.train(total_timesteps=256, save_path=leg_ckpt2)
+    assert meta_leg["policy_origin"] == "unknown_legacy"
+    assert loaded_legacy.active_policy_type == "LEGACY_PPO"
+
+
+def test_unloaded_arena_suppresses_fake_rl_and_apply_propagates_dqn_and_topology(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """024-B (C1/C7). Unloaded arena/server report UNLOADED with null savings; apply propagates real DQN."""
+    from src.agents.live_trainer import DQN_LEARNING_STARTS, DQN_TRAIN_FREQ, LiveHeadToHeadArena, LiveTrainingManager
+    from src.web import server
+
+    # 1. Unloaded arena: no implicit act_rl=4 step, all RL and comparison metrics are None.
+    arena = LiveHeadToHeadArena(topology_type="fattree_k4", models_dir=tmp_path)
+    step0 = arena.step()
+    assert step0["rl_policy_loaded"] is False
+    assert step0["active_policy_type"] == "UNLOADED"
+    assert arena.env_rl.current_step == 0
+    assert step0["ospf"]["power_w"] > 0.0
+    assert all(v is None for v in step0["rl"].values())
+    assert all(v is None for v in step0["comparison"].values())
+
+    # 2. Unloaded SimulationEngine (default allow_heuristic_fallback=False) vs explicit opt-in fallback.
+    sim = server.SimulationEngine(models_dir=tmp_path, allow_heuristic_fallback=False)
+    sim.set_topology("fattree_k4")
+    tel_unloaded = sim.trigger_step()
+    assert tel_unloaded["rl_policy_loaded"] is False
+    assert tel_unloaded["active_policy_type"] == "UNLOADED"
+    assert tel_unloaded["net_sleep_savings_percent"] is None
+    assert tel_unloaded["reward"] is None
+    with pytest.raises(FileNotFoundError):
+        sim.reload_agent()
+
+    sim_opt_in = server.SimulationEngine(models_dir=tmp_path, allow_heuristic_fallback=True)
+    tel_fb = sim_opt_in.trigger_step()
+    assert tel_fb["rl_policy_loaded"] is False
+    assert tel_fb["active_policy_type"] == "HEURISTIC_FALLBACK"
+    assert tel_fb["fallback_active"] is True
+
+    # 3. Train real CPU SB3 DQN via LiveTrainingManager and invoke /api/train/apply.
+    mgr = LiveTrainingManager(models_dir=tmp_path)
+    min_dqn = DQN_LEARNING_STARTS + DQN_TRAIN_FREQ
+    assert mgr.start_training(algo="DQN", timesteps=min_dqn, lr=3e-4, topology_type="fattree_k4")["status"] == "ok"
+    worker = mgr.active_thread
+    if worker is not None:
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+
+    monkeypatch.setattr(server, "sim_engine", sim)
+    monkeypatch.setattr(server, "training_manager", mgr)
+    monkeypatch.setattr(server, "arena", arena)
+
+    apply_res = server.apply_trained_model()
+    assert apply_res["status"] == "ok"
+    assert apply_res["algo"] == "DQN"
+    assert apply_res["active_policy_type"] == "DQN"
+    assert sim.rl_agent is not None and sim.rl_agent.active_policy_type == "DQN"
+
+    tel_loaded = sim.trigger_step()
+    assert tel_loaded["rl_policy_loaded"] is True
+    assert tel_loaded["active_policy_type"] == "DQN"
+    assert tel_loaded["reward"] is not None
+
+    step_loaded = arena.step()
+    assert step_loaded["rl_policy_loaded"] is True
+    assert step_loaded["active_policy_type"] == "DQN"
+    assert step_loaded["rl"]["power_w"] is not None
+    assert step_loaded["comparison"]["watts_saved"] is not None
+
+    # 4. Switching topology to nsfnet (no checkpoint) clears agent cleanly to UNLOADED.
+    sim.set_topology("nsfnet")
+    assert sim.rl_agent is None
+    assert sim.trigger_step()["active_policy_type"] == "UNLOADED"
+
+
+def test_cli_consumers_require_explicit_valid_checkpoint_and_load_cleanly(tmp_path: Path):
+    """024-B (C1). benchmark.py, benchmark_k6.py, and generate_report.py fail without checkpoint and load valid bundles."""
+    from scripts.benchmark import load_benchmark_rl_agent
+    from scripts.benchmark_k6 import load_k6_benchmark_agents
+    from scripts.generate_report import run_evaluation_suite
+
+    env_k4 = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=12)
+    env_k6_a = GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=12)
+    env_k6_b = GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=12)
+
+    with pytest.raises(FileNotFoundError):
+        load_benchmark_rl_agent(env_k4, models_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        load_k6_benchmark_agents(env_k6_a, env_k6_b, models_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        run_evaluation_suite(num_steps=8, seed=60001, models_dir=tmp_path)
+
+    GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=16, training_mode=True),
+        algo="PPO",
+        device="cpu",
+        seed=1,
+    ).train(total_timesteps=256, save_path=str(tmp_path / "ppo_green_agent_fattree_k4.zip"))
+    GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=16, training_mode=True),
+        algo="PPO",
+        device="cpu",
+        seed=1,
+    ).train(total_timesteps=256, save_path=str(tmp_path / "ppo_green_agent_fattree_k6.zip"))
+
+    ag_bench = load_benchmark_rl_agent(env_k4, models_dir=tmp_path)
+    assert ag_bench.is_trained and ag_bench.active_policy_type == "PPO"
+
+    ag_raw, ag_sh = load_k6_benchmark_agents(env_k6_a, env_k6_b, models_dir=tmp_path)
+    assert ag_raw.is_trained and ag_sh.is_trained
+
+    suite = run_evaluation_suite(num_steps=8, seed=60001, models_dir=tmp_path)
+    assert suite["Green RL Agent (Ours)"]["active_policy_type"] == "PPO"
+    assert suite["Green RL Agent (Ours)"]["policy_origin"] == "pure_ppo"
+
+
+def test_safe_checkpoint_selection_blocks_unsafe_final_and_preserves_existing_deployment(tmp_path: Path):
+    """024-B (Safe Selection). Unsafe runs never overwrite best_model.zip or pre-existing deployment bundles."""
+    from src.agents.checkpoint_bundle import sha256_file, verify_bundle
+    from scripts.train_full_abilene import select_and_promote_safe_checkpoint
+
+    out_dir = tmp_path / "abilene_run"
+    deploy_dir = tmp_path / "deploy"
+    out_dir.mkdir()
+    deploy_dir.mkdir()
+
+    env_ab = GreenNetworkEnv(
+        topology_type="abilene",
+        green_mode="link_level",
+        traffic_source="synthetic",
+        max_steps_per_episode=16,
+        training_mode=True,
+    )
+    # 1. Pre-existing valid deployment bundle on disk.
+    prev_deploy = deploy_dir / "ppo_green_agent_abilene.zip"
+    GreenRLAgent(env=env_ab, algo="PPO", device="cpu", seed=10).train(total_timesteps=256, save_path=str(prev_deploy))
+    prev_meta = verify_bundle(prev_deploy, require_metadata=True)
+    assert prev_meta is not None
+    prev_sha = sha256_file(prev_deploy)
+
+    # 2. Candidate checkpoints from a new run where NONE meets QoS safety.
+    cand_ckpt = out_dir / "checkpoint_step_256.zip"
+    final_ckpt = out_dir / "final_model.zip"
+    GreenRLAgent(env=env_ab, algo="PPO", device="cpu", seed=99).train(total_timesteps=256, save_path=str(cand_ckpt))
+    GreenRLAgent(env=env_ab, algo="PPO", device="cpu", seed=100).train(total_timesteps=256, save_path=str(final_ckpt))
+
+    unsafe_records = [
+        {"timestep": 256, "checkpoint_path": str(cand_ckpt), "is_qos_safe": False, "ppo": {"energy_savings_percent": 25.0}}
+    ]
+    res_unsafe = select_and_promote_safe_checkpoint(unsafe_records, str(out_dir), str(prev_deploy))
+    assert res_unsafe["selection_status"] == "NO_QOS_SAFE_CHECKPOINT"
+    assert res_unsafe["best_model_path"] is None
+    assert res_unsafe["deployment_updated"] is False
+    assert not (out_dir / "best_model.zip").exists()
+    # Pre-existing deployment bundle must remain completely intact!
+    assert sha256_file(prev_deploy) == prev_sha
+    assert verify_bundle(prev_deploy, require_metadata=True)["bundle"]["bundle_id"] == prev_meta["bundle"]["bundle_id"]
+
+    # 3. Eligible QoS-safe candidate IS promoted cleanly via promote_bundle.
+    safe_records = [
+        {
+            "timestep": 256,
+            "checkpoint_path": str(cand_ckpt),
+            "is_qos_safe": True,
+            "ppo": {"energy_savings_percent": 14.5, "sla_violation_percent": 0.0, "mean_packet_loss_rate": 0.0},
+        }
+    ]
+    res_safe = select_and_promote_safe_checkpoint(safe_records, str(out_dir), str(prev_deploy))
+    assert res_safe["selection_status"] == "SAFE_CANDIDATE_PROMOTED"
+    assert res_safe["deployment_updated"] is True
+    assert (out_dir / "best_model.zip").is_file()
+    assert sha256_file(out_dir / "best_model.zip") == sha256_file(cand_ckpt)
+    assert sha256_file(prev_deploy) == sha256_file(cand_ckpt)
+    assert verify_bundle(prev_deploy, require_metadata=True) is not None
+
+
+# ---------------------------------------------------------------------------
+# REV-05 024-C: C8 Resume/Warm-Start/DQN Replay, RNG Progression & C9 Reward Gating
+# ---------------------------------------------------------------------------
+def test_ppo_continue_preserves_optimizer_and_warm_start_resets_optimizer_lr_and_keeps_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """024-C (C8). PPO continue preserves optimizer/timesteps/norm; warm_start transfers weights into fresh optimizer & LR."""
+    env1 = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True)
+    ag1 = GreenRLAgent(
+        env=env1,
+        algo="PPO",
+        device="cpu",
+        seed=42,
+        learning_rate=3e-4,
+        gamma=0.98,
+        use_vec_normalize=True,
+        norm_obs=True,
+        norm_reward=True,
+        use_shield=False,
+    )
+    ckpt1 = str(tmp_path / "ppo_s1.zip")
+    meta1 = ag1.train(total_timesteps=256, save_path=ckpt1)
+    s1_params = _snapshot_policy_params(ag1.model)
+    s1_opt_steps = [int(st["step"]) for st in ag1.model.policy.optimizer.state.values() if "step" in st]
+    assert s1_opt_steps and s1_opt_steps[0] > 0
+    s1_obs_cnt = float(ag1._vec_normalize_env.obs_rms.count)
+    s1_ret_cnt = float(ag1._vec_normalize_env.ret_rms.count)
+
+    # 1. Continue mode: optimizer step count, timesteps, and VecNormalize stats all advance; weights update.
+    ag_cont = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True),
+        algo="PPO",
+        device="cpu",
+        seed=99,
+        gamma=0.98,
+        use_shield=False,
+    )
+    ckpt_cont = str(tmp_path / "ppo_cont.zip")
+    meta_cont = ag_cont.resume_training(ckpt1, additional_timesteps=256, save_path=ckpt_cont, mode="continue")
+    cont_opt_steps = [int(st["step"]) for st in ag_cont.model.policy.optimizer.state.values() if "step" in st]
+    assert cont_opt_steps[0] > s1_opt_steps[0]
+    assert meta_cont["num_timesteps"] >= meta1["num_timesteps"] + 256
+    assert float(ag_cont._vec_normalize_env.obs_rms.count) > s1_obs_cnt
+    assert float(ag_cont._vec_normalize_env.ret_rms.count) > s1_ret_cnt
+    cont_params = _snapshot_policy_params(ag_cont.model)
+    assert any(not torch.allclose(s1_params[k], cont_params[k]) for k in s1_params if s1_params[k].is_floating_point())
+
+    # 2. Warm-start mode: transfers exact initial weights into a fresh optimizer with requested LR=1e-4 & reset timesteps.
+    ag_ws = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True),
+        algo="PPO",
+        device="cpu",
+        seed=7,
+        learning_rate=1e-4,
+        gamma=0.98,
+        use_shield=False,
+    )
+    pre_learn_snapshot: dict[str, object] = {}
+    orig_train = ag_ws.train
+
+    def spy_train(*args, **kwargs):
+        pre_learn_snapshot["params"] = _snapshot_policy_params(ag_ws.model)
+        pre_learn_snapshot["opt_state_len"] = len(ag_ws.model.policy.optimizer.state)
+        pre_learn_snapshot["lr"] = float(ag_ws.model.learning_rate)
+        pre_learn_snapshot["num_timesteps"] = int(ag_ws.model.num_timesteps)
+        pre_learn_snapshot["obs_cnt"] = float(ag_ws._vec_normalize_env.obs_rms.count)
+        return orig_train(*args, **kwargs)
+
+    monkeypatch.setattr(ag_ws, "train", spy_train)
+    ckpt_ws = str(tmp_path / "ppo_ws.zip")
+    meta_ws = ag_ws.resume_training(ckpt1, additional_timesteps=256, save_path=ckpt_ws, mode="warm_start")
+
+    ws_init_params = pre_learn_snapshot["params"]
+    for k in s1_params:
+        assert torch.equal(s1_params[k], ws_init_params[k])  # type: ignore[index]
+    assert pre_learn_snapshot["opt_state_len"] == 0
+    assert pre_learn_snapshot["lr"] == pytest.approx(1e-4)
+    assert pre_learn_snapshot["num_timesteps"] == 0
+    assert pre_learn_snapshot["obs_cnt"] == pytest.approx(s1_obs_cnt)
+    assert meta_ws["num_timesteps"] == 256
+    ws_final_params = _snapshot_policy_params(ag_ws.model)
+    assert any(not torch.allclose(s1_params[k], ws_final_params[k]) for k in s1_params if s1_params[k].is_floating_point())
+
+
+def test_dqn_continue_requires_verified_replay_buffer_and_warm_start_uses_fresh_buffer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """024-C (C8). DQN continue requires verified replay buffer; warm_start starts with fresh empty buffer & requested LR."""
+    from src.agents.checkpoint_bundle import CheckpointBundleError, replay_buffer_path
+
+    # 1. DQN bundle without replay buffer is rejected for mode='continue'.
+    ag_no_rb = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True),
+        algo="DQN",
+        device="cpu",
+        seed=42,
+    )
+    ckpt_no_rb = str(tmp_path / "dqn_no_rb.zip")
+    ag_no_rb.train(total_timesteps=520, save_path=ckpt_no_rb, save_replay_buffer=False)
+
+    ag_fail = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True),
+        algo="DQN",
+        device="cpu",
+        seed=42,
+    )
+    with pytest.raises(ValueError, match="requires a verified replay buffer"):
+        ag_fail.resume_training(ckpt_no_rb, additional_timesteps=20, save_path=str(tmp_path / "x.zip"), mode="continue")
+
+    # 2. DQN bundle WITH replay buffer: corrupted buffer rejected before training; valid buffer restored & continued.
+    ckpt_rb = str(tmp_path / "dqn_with_rb.zip")
+    meta_rb = ag_no_rb.train(total_timesteps=520, save_path=ckpt_rb, save_replay_buffer=True)
+    expected_rb_size = int(ag_no_rb.model.replay_buffer.size())
+    assert expected_rb_size >= 520
+    assert meta_rb["has_replay_buffer"] is True
+    rb_file = Path(replay_buffer_path(ckpt_rb))
+    assert rb_file.is_file()
+
+    orig_rb_bytes = rb_file.read_bytes()
+    rb_file.write_bytes(orig_rb_bytes[:-1] + bytes([orig_rb_bytes[-1] ^ 0xFF]))
+    with pytest.raises(CheckpointBundleError, match="digest mismatch"):
+        ag_fail.resume_training(ckpt_rb, additional_timesteps=20, save_path=str(tmp_path / "y.zip"), mode="continue")
+    rb_file.write_bytes(orig_rb_bytes)
+
+    ag_cont = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True),
+        algo="DQN",
+        device="cpu",
+        seed=42,
+    )
+    seen_rb_size: list[int] = []
+    orig_train = ag_cont.train
+
+    def spy_cont_train(*args, **kwargs):
+        seen_rb_size.append(int(ag_cont.model.replay_buffer.size()))
+        return orig_train(*args, **kwargs)
+
+    monkeypatch.setattr(ag_cont, "train", spy_cont_train)
+    ckpt_cont = str(tmp_path / "dqn_cont.zip")
+    meta_cont = ag_cont.resume_training(
+        ckpt_rb, additional_timesteps=24, save_path=ckpt_cont, mode="continue", save_replay_buffer=True
+    )
+    assert seen_rb_size == [expected_rb_size]
+    assert meta_cont["num_timesteps"] >= meta_rb["num_timesteps"] + 24
+
+    # 3. DQN warm_start uses a fresh empty replay buffer, fresh optimizer, and requested LR.
+    ag_ws = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True),
+        algo="DQN",
+        device="cpu",
+        seed=11,
+        learning_rate=1e-4,
+    )
+    ws_obs: dict[str, object] = {}
+    orig_ws_train = ag_ws.train
+
+    def spy_ws_train(*args, **kwargs):
+        ws_obs["rb_size"] = int(ag_ws.model.replay_buffer.size())
+        ws_obs["opt_len"] = len(ag_ws.model.policy.optimizer.state)
+        ws_obs["lr"] = float(ag_ws.model.learning_rate)
+        return orig_ws_train(*args, **kwargs)
+
+    monkeypatch.setattr(ag_ws, "train", spy_ws_train)
+    meta_ws = ag_ws.resume_training(ckpt_rb, additional_timesteps=32, save_path=str(tmp_path / "dqn_ws.zip"), mode="warm_start")
+    assert ws_obs == {"rb_size": 0, "opt_len": 0, "lr": pytest.approx(1e-4)}
+    assert meta_ws["num_timesteps"] == 32
+
+
+def test_eval_implicit_resets_progress_explicit_seeds_reproduce_and_callback_preserves_rng(tmp_path: Path):
+    """024-C (C8). Consecutive unseeded eval resets do not repeat seed=42; callbacks never mutate global RNG."""
+    import random
+    from scripts.train_pilot_fattree_k4 import FatTreePilotCallback
+
+    # 1. Consecutive implicit resets on an unseeded eval env must progress (not repeat seed=42).
+    env_unseeded = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=8, training_mode=False)
+    env_unseeded.reset()
+    _, _, _, _, i1 = env_unseeded.step(7)
+    env_unseeded.reset()
+    _, _, _, _, i2 = env_unseeded.step(7)
+    env_unseeded.reset()
+    _, _, _, _, i3 = env_unseeded.step(7)
+    demands = {i1["total_demand_mbps"], i2["total_demand_mbps"], i3["total_demand_mbps"]}
+    assert len(demands) >= 2, "Unseeded consecutive eval resets repeated the exact same seed"
+
+    # 2. Explicit seed reproduces exact episode 1 and subsequent unseeded episode 2 across two envs.
+    e_a = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=8, training_mode=False)
+    e_b = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=8, training_mode=False)
+    e_a.reset(seed=60010)
+    e_b.reset(seed=60010)
+    assert e_a.step(7)[4]["total_demand_mbps"] == e_b.step(7)[4]["total_demand_mbps"]
+    e_a.reset()
+    e_b.reset()
+    assert e_a.step(7)[4]["total_demand_mbps"] == e_b.step(7)[4]["total_demand_mbps"]
+
+    # 3. FatTreePilotCallback validation step does not mutate global Python, NumPy, or Torch RNG.
+    ag = GreenRLAgent(
+        env=GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=16, training_mode=True),
+        algo="PPO",
+        device="cpu",
+        seed=42,
+    )
+    cb = FatTreePilotCallback(eval_freq=10, checkpoint_dir=str(tmp_path / "cb"), verbose=0)
+    cb.init_callback(ag.model)
+    py_before = random.getstate()
+    np_before = np.random.get_state()[1].copy()
+    th_before = torch.get_rng_state().clone()
+    cb._run_evaluation_and_checkpoint(10)
+    assert py_before == random.getstate()
+    assert np.array_equal(np_before, np.random.get_state()[1])
+    assert torch.equal(th_before, torch.get_rng_state())
+
+
+def test_k4_intra_edge_congestion_does_not_suppress_excess_core_waste_penalty():
+    """024-C (C9). Unrelated intra-edge congestion (100 vs 920 Mbps) keeps excess-core waste_penalty and lowers reward."""
+    # 1. Intra-edge counterfactual (h_0_0_0 -> h_0_0_1 never traverses core switches) under Action 7 (4 active cores).
+    e_100 = GreenNetworkEnv(topology_type="fattree_k4", max_steps_per_episode=10)
+    e_920 = GreenNetworkEnv(topology_type="fattree_k4", max_steps_per_episode=10)
+    e_100.reset(seed=1)
+    e_920.reset(seed=1)
+    _, r_100, _, _, i_100 = e_100.step(7, external_demands=[FlowDemand("f1", "h_0_0_0", "h_0_0_1", 100.0, 1)])
+    _, r_920, _, _, i_920 = e_920.step(7, external_demands=[FlowDemand("f1", "h_0_0_0", "h_0_0_1", 920.0, 1)])
+
+    assert i_100["packet_loss_rate"] == 0.0 and i_920["packet_loss_rate"] == 0.0
+    assert i_920["max_utilization"] >= 0.90
+    assert i_100["reward_components"]["waste_penalty"] == pytest.approx(10.5)
+    assert i_920["reward_components"]["waste_penalty"] == pytest.approx(10.5)
+    assert i_920["avg_delay_ms"] > i_100["avg_delay_ms"]
+    assert i_920["reward_components"]["delay_penalty"] > i_100["reward_components"]["delay_penalty"]
+    assert r_920 < r_100
+
+    # 2. Genuine inter-pod backbone load (>= 0.70 on core links) legitimately suppresses waste_penalty.
+    inter_pod_heavy = [
+        FlowDemand("ip_0", "h_0_0_0", "h_1_0_0", 750.0, 1),
+        FlowDemand("ip_1", "h_0_0_1", "h_2_0_0", 750.0, 1),
+        FlowDemand("ip_2", "h_0_1_0", "h_3_0_0", 750.0, 1),
+    ]
+    e_bb = GreenNetworkEnv(topology_type="fattree_k4", max_steps_per_episode=10)
+    e_bb.reset(seed=1)
+    _, _, _, _, i_bb = e_bb.step(7, external_demands=inter_pod_heavy)
+    assert i_bb["reward_components"]["waste_penalty"] == 0.0
+
+    # 3. Flapping and override penalty directionality remain intact.
+    fl = [FlowDemand("light", "h_0_0_0", "h_1_0_0", 50.0, 1)]
+    ef_fast = GreenNetworkEnv(topology_type="fattree_k4", min_dwell_steps=3)
+    ef_dwell = GreenNetworkEnv(topology_type="fattree_k4", min_dwell_steps=3)
+    ef_fast.reset(seed=1)
+    ef_dwell.reset(seed=1)
+    ef_fast.step(0, external_demands=fl)
+    _, r_fast, _, _, i_fast = ef_fast.step(4, external_demands=fl)
+    for _ in range(3):
+        ef_dwell.step(0, external_demands=fl)
+    _, r_dwell, _, _, i_dwell = ef_dwell.step(4, external_demands=fl)
+    assert i_fast["reward_components"]["flapping_penalty"] > 0.0
+    assert i_dwell["reward_components"]["flapping_penalty"] == 0.0
+    assert r_fast < r_dwell
+
+    heavy = [FlowDemand(f"hf_{i}", f"h_{i % 4}_0_0", f"h_{(i + 1) % 4}_1_1", 700.0, 1) for i in range(4)]
+    e_ov0 = GreenNetworkEnv(topology_type="fattree_k4", use_safety_filter=True, override_penalty_weight=0.0)
+    e_ov2 = GreenNetworkEnv(topology_type="fattree_k4", use_safety_filter=True, override_penalty_weight=2.0)
+    e_ov0.reset(seed=1)
+    e_ov2.reset(seed=1)
+    e_ov0.step(7, external_demands=heavy)
+    e_ov2.step(7, external_demands=heavy)
+    _, r_ov0, _, _, i_ov0 = e_ov0.step(0, external_demands=heavy)
+    _, r_ov2, _, _, i_ov2 = e_ov2.step(0, external_demands=heavy)
+    assert i_ov2["action_overridden"] is True
+    assert i_ov2["reward_components"]["override_penalty"] == pytest.approx(2.0)
+    assert (r_ov0 - r_ov2) == pytest.approx(2.0, abs=1e-6)

@@ -103,9 +103,75 @@ function initSimSocket() {
     };
 }
 
+function formatPolicyIdentity(policyType, fallbackActive, rlLoaded) {
+    if (policyType === "PPO") {
+        return { button: "🤖 PPO Politikası", badge: "PPO", dotClass: "dot dot-green" };
+    }
+    if (policyType === "DQN") {
+        return { button: "🤖 DQN Politikası", badge: "DQN", dotClass: "dot dot-green" };
+    }
+    if (policyType === "EXPERIMENTAL_BC_PPO") {
+        return { button: "🧪 Hibrit BC+PPO", badge: "BC+PPO", dotClass: "dot dot-green" };
+    }
+    if (policyType && policyType.startsWith("LEGACY_")) {
+        const algo = policyType.replace("LEGACY_", "");
+        return { button: `📦 Miras ${algo}`, badge: `Miras ${algo}`, dotClass: "dot dot-gray" };
+    }
+    if (policyType === "HEURISTIC_FALLBACK" || fallbackActive) {
+        return { button: "⚙️ Sezgisel Yedek", badge: "Fallback", dotClass: "dot dot-gray" };
+    }
+    if (policyType === "OSPF") {
+        return { button: rlLoaded ? "🤖 RL Politikası (Hazır)" : "⚠️ RL Modeli Yok", badge: "OSPF", dotClass: "dot dot-gray" };
+    }
+    if (policyType === "HEURISTIC" || policyType === "MANUAL") {
+        return { button: rlLoaded ? "🤖 RL Politikası (Hazır)" : "⚠️ RL Modeli Yok", badge: policyType, dotClass: "dot dot-gray" };
+    }
+    return { button: "⚠️ RL Modeli Yüklü Değil", badge: "Yüksüz", dotClass: "dot dot-gray" };
+}
+
+function formatArenaBattlePayload(battle) {
+    if (!battle || battle.rl_policy_loaded === false || battle.active_policy_type === "UNLOADED") {
+        return {
+            policyLabel: "Model Yüklü Değil (UNLOADED)",
+            rlPowerText: "--",
+            savingsText: "--",
+            carbonText: "--"
+        };
+    }
+    const rlPower = battle.rl && battle.rl.power_w !== null && battle.rl.power_w !== undefined
+        ? `${Math.round(battle.rl.power_w)} W`
+        : "--";
+    const savPct = battle.comparison && battle.comparison.energy_savings_percent !== null && battle.comparison.energy_savings_percent !== undefined
+        ? `${battle.comparison.energy_savings_percent}%`
+        : "--";
+    const co2g = battle.comparison && battle.comparison.carbon_saved_grams !== null && battle.comparison.carbon_saved_grams !== undefined
+        ? `${battle.comparison.carbon_saved_grams} g`
+        : "--";
+    return {
+        policyLabel: battle.active_policy_type || "RL",
+        rlPowerText: rlPower,
+        savingsText: savPct,
+        carbonText: co2g
+    };
+}
+
 function updateSimDashboard(data) {
     activeTopologyType = data.topology_type || activeTopologyType;
     isLinkLevelMode = Boolean(data.is_link_level);
+
+    const policyUi = formatPolicyIdentity(
+        data.active_policy_type || "UNLOADED",
+        Boolean(data.fallback_active),
+        Boolean(data.rl_policy_loaded)
+    );
+    const modeRlLabel = document.getElementById("label-mode-rl");
+    if (modeRlLabel) modeRlLabel.textContent = policyUi.button;
+    const modeRlDot = document.getElementById("dot-mode-rl");
+    if (modeRlDot) modeRlDot.className = policyUi.dotClass;
+    const statusPill = document.getElementById("ai-status-pill");
+    if (statusPill) statusPill.textContent = policyUi.badge;
+    const metaPolicyEl = document.getElementById("ai-meta-policy");
+    if (metaPolicyEl) metaPolicyEl.textContent = data.active_policy_type || "UNLOADED";
 
     if (data.burst_mode !== undefined) {
         burstActive = Boolean(data.burst_mode);
@@ -168,33 +234,49 @@ function updateSimDashboard(data) {
         barPower.style.width = `${powerPct}%`;
     }
 
-    // 2. HUD Card 2: True Switch-Sleep Energy Savings (0% when 0 switches sleep!)
-    const netSavingsW = Math.round(data.net_sleep_savings_w || 0);
-    const netSavingsPct = data.net_sleep_savings_percent !== undefined ? data.net_sleep_savings_percent : 0;
-    const totalEeeSavingsPct = data.energy_savings_percent || 0;
+    // 2. HUD Card 2: True Switch-Sleep Energy Savings (null when RL model is unloaded)
+    const savingsAvailable = data.net_sleep_savings_percent !== null && data.net_sleep_savings_percent !== undefined;
+    const netSavingsW = savingsAvailable && data.net_sleep_savings_w !== null && data.net_sleep_savings_w !== undefined
+        ? Math.round(data.net_sleep_savings_w)
+        : null;
+    const netSavingsPct = savingsAvailable ? data.net_sleep_savings_percent : null;
+    const totalEeeSavingsPct = data.energy_savings_percent !== null && data.energy_savings_percent !== undefined
+        ? data.energy_savings_percent
+        : 0;
 
     const savingsEl = document.getElementById("val-savings");
-    if (savingsEl) savingsEl.textContent = `${netSavingsPct}%`;
+    if (savingsEl) savingsEl.textContent = netSavingsPct !== null ? `${netSavingsPct}%` : "--";
 
     const savingsDetailEl = document.getElementById("val-savings-detail");
     if (savingsDetailEl) {
-        if (netSavingsW > 0) {
+        if (!savingsAvailable) {
+            savingsDetailEl.textContent = "RL Modeli Yüklü Değil (Karşılaştırma Yok)";
+        } else if (netSavingsW !== null && netSavingsW > 0) {
             savingsDetailEl.textContent = `Net -${netSavingsW} W (Donanım EEE Dahil: %${totalEeeSavingsPct})`;
         } else {
-            savingsDetailEl.textContent = `0 W Switch Tasarrufu (Tüm Omurgalar Açık)`;
+            savingsDetailEl.textContent = "0 W Switch Tasarrufu (Tüm Omurgalar Açık)";
         }
     }
 
     // 3. HUD Card 3: Carbon Emissions & Grid Carbon Intensity
     const cm = data.carbon_metrics || {};
-    const hourlyCO2 = cm.saved_carbon_vs_ospf_g_hr !== undefined ? cm.saved_carbon_vs_ospf_g_hr : (netSavingsW * 0.42).toFixed(1);
-    const dailyCO2Kg = cm.saved_carbon_daily_kg !== undefined ? cm.saved_carbon_daily_kg : ((netSavingsW * 0.42 * 24) / 1000).toFixed(2);
+    const co2Available = savingsAvailable && cm.saved_carbon_vs_ospf_g_hr !== null;
+    const hourlyCO2 = !co2Available ? null : (
+        cm.saved_carbon_vs_ospf_g_hr !== undefined ? cm.saved_carbon_vs_ospf_g_hr : ((netSavingsW || 0) * 0.42).toFixed(1)
+    );
+    const dailyCO2Kg = !co2Available ? null : (
+        cm.saved_carbon_daily_kg !== undefined ? cm.saved_carbon_daily_kg : (((netSavingsW || 0) * 0.42 * 24) / 1000).toFixed(2)
+    );
     const gridCI = cm.carbon_intensity_g_kwh || 420;
     
     const carbonHourlyEl = document.getElementById("val-carbon-hourly");
-    if (carbonHourlyEl) carbonHourlyEl.innerHTML = `${hourlyCO2} <small>g CO₂/saat</small>`;
+    if (carbonHourlyEl) {
+        carbonHourlyEl.innerHTML = hourlyCO2 !== null ? `${hourlyCO2} <small>g CO₂/saat</small>` : `-- <small>g CO₂/saat</small>`;
+    }
     const carbonDailyEl = document.getElementById("val-carbon-daily");
-    if (carbonDailyEl) carbonDailyEl.textContent = `Günde ~${dailyCO2Kg} kg CO₂ önleniyor`;
+    if (carbonDailyEl) {
+        carbonDailyEl.textContent = dailyCO2Kg !== null ? `Günde ~${dailyCO2Kg} kg CO₂ önleniyor` : "RL Modeli Yüklü Değil";
+    }
     const carbonIntensityEl = document.getElementById("val-carbon-intensity");
     if (carbonIntensityEl) carbonIntensityEl.textContent = `Şebeke Karbon Yoğunluğu: ${gridCI} g/kWh`;
 
@@ -268,7 +350,11 @@ function updateSimDashboard(data) {
         if (heroTime) heroTime.textContent = data.ai_speech.time || "--:--:--";
         if (heroMsg) heroMsg.textContent = data.ai_speech.message || "";
         if (metaDemand) metaDemand.textContent = `${Math.round(data.ai_speech.demand_mbps || 0)} Mbps`;
-        if (metaSavings) metaSavings.textContent = `%${data.ai_speech.savings_pct || 0}`;
+        if (metaSavings) {
+            metaSavings.textContent = data.ai_speech.savings_pct !== null && data.ai_speech.savings_pct !== undefined
+                ? `%${data.ai_speech.savings_pct}`
+                : "--";
+        }
         
         if (metaCores) {
             metaCores.textContent = `${activeCount} / ${totalCores} Aktif`;

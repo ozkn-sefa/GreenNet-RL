@@ -21,7 +21,11 @@ if sys.platform.startswith("win"):
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from pathlib import Path
+from typing import Optional
+
 from src.env.green_network_env import GreenNetworkEnv
+from src.agents.live_trainer import resolve_existing_checkpoint
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
 from src.agents.evaluate import evaluate_agent
@@ -47,17 +51,34 @@ def set_plot_style():
     })
 
 
-def run_evaluation_suite(num_steps: int = 120, seed: int = 42):
-    """Executes evaluation across all candidate algorithms."""
+def run_evaluation_suite(
+    num_steps: int = 120,
+    seed: int = 42,
+    *,
+    model_path: Optional[str] = None,
+    algo: Optional[str] = None,
+    models_dir: Optional[Path] = None,
+):
+    """Executes evaluation across all candidate algorithms using an explicit validated RL checkpoint."""
     print("=" * 70)
     print(" [*] RUNNING FULL ACADEMIC EVALUATION SUITE")
     print(f" [*] Evaluation Steps: {num_steps} | Seed: {seed}")
     print("=" * 70)
 
     env = GreenNetworkEnv(k=4, max_steps_per_episode=num_steps)
-    model_path = os.path.join("models", "ppo_green_agent.zip")
-    
-    rl_agent = GreenRLAgent(env=env, algo="PPO", model_path=model_path if os.path.exists(model_path) else None)
+    resolved_path, resolved_algo = resolve_existing_checkpoint(
+        "fattree_k4",
+        algo=algo,
+        explicit_path=model_path,
+        models_dir=models_dir,
+        confine_to_models_dir=True,
+    )
+    rl_agent = GreenRLAgent(
+        env=env,
+        algo=resolved_algo,
+        model_path=str(resolved_path),
+        allow_heuristic_fallback=False,
+    )
 
     candidates = {
         "OSPF / ECMP (Baseline)": (OSPFBaselineAgent(env=env), "#6c757d"),
@@ -71,6 +92,9 @@ def run_evaluation_suite(num_steps: int = 120, seed: int = 42):
         print(f"[*] Evaluating {name}...")
         summary = evaluate_agent(agent, env, num_steps=num_steps, seed=seed)
         summary["color"] = color
+        if agent is rl_agent:
+            summary["active_policy_type"] = rl_agent.active_policy_type
+            summary["policy_origin"] = rl_agent.policy_origin
         results[name] = summary
 
     return results

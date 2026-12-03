@@ -4,21 +4,68 @@ Kullanim:
     python scripts/benchmark_k6.py
 """
 
+from pathlib import Path
+from typing import Optional, Tuple
+
 import numpy as np
 from src.env.green_network_env import GreenNetworkEnv
+from src.agents.live_trainer import resolve_existing_checkpoint
 from src.agents.rl_agent import GreenRLAgent
 
 
-def main():
+def load_k6_benchmark_agents(
+    env_raw: GreenNetworkEnv,
+    env_shield: GreenNetworkEnv,
+    *,
+    model_path: Optional[str] = None,
+    algo: Optional[str] = None,
+    models_dir: Optional[Path] = None,
+) -> Tuple[GreenRLAgent, GreenRLAgent]:
+    """Resolve and load validated Fat-Tree k=6 RL agents (raw and shielded) without fallback."""
+    resolved_path, resolved_algo = resolve_existing_checkpoint(
+        "fattree_k6",
+        algo=algo,
+        explicit_path=model_path,
+        models_dir=models_dir,
+        confine_to_models_dir=True,
+    )
+    agent_raw = GreenRLAgent(
+        env=env_raw,
+        algo=resolved_algo,
+        model_path=str(resolved_path),
+        device="cpu",
+        use_shield=False,
+        allow_heuristic_fallback=False,
+    )
+    agent_shield = GreenRLAgent(
+        env=env_shield,
+        algo=resolved_algo,
+        model_path=str(resolved_path),
+        device="cpu",
+        use_shield=True,
+        allow_heuristic_fallback=False,
+    )
+    return agent_raw, agent_shield
+
+
+def main(
+    model_path: Optional[str] = None,
+    algo: Optional[str] = None,
+    models_dir: Optional[Path] = None,
+):
     print("=" * 112)
     print(" [GREEN DCN] FAT-TREE k=6 — SAF SINIR AGI vs. KALKANLI MODEL, KARBON & PROAKTIF TAHMIN RAPORU")
     print("=" * 112)
 
     env_raw = GreenNetworkEnv(topology_type="fattree_k6", max_steps_per_episode=15)
-    agent_raw = GreenRLAgent(env=env_raw, device="cpu", use_shield=False)
-
     env_shield = GreenNetworkEnv(topology_type="fattree_k6", max_steps_per_episode=15)
-    agent_shield = GreenRLAgent(env=env_shield, device="cpu", use_shield=True)
+    agent_raw, agent_shield = load_k6_benchmark_agents(
+        env_raw,
+        env_shield,
+        model_path=model_path,
+        algo=algo,
+        models_dir=models_dir,
+    )
 
     intensities = [0.22, 0.35, 0.55, 0.85, 1.15, 1.50, 1.85, 2.40]
     print(

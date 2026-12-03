@@ -37,6 +37,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.env.green_network_env import GreenNetworkEnv
 from src.data.abilene_loader import AbileneDataLoader, RealTrafficSource, AbileneMissingDataError
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
+from src.agents.checkpoint_bundle import (
+    build_sb3_checkpoint_metadata,
+    promote_bundle,
+    remove_bundle,
+    save_sb3_bundle,
+)
 from src.metrics import EpisodeMetricsAccumulator, energy_savings_percent, format_metric
 
 
@@ -164,9 +170,16 @@ class AbilenePilotValidationCallback(BaseCallback):
 
     def _run_evaluation_and_checkpoint(self, timestep: int):
         checkpoint_path = os.path.join(self.checkpoint_dir, f"checkpoint_step_{timestep}.zip")
-        self.model.save(checkpoint_path)
+        metadata = build_sb3_checkpoint_metadata(
+            self.model,
+            algo="PPO",
+            policy_origin="pure_ppo",
+            env=self.training_env,
+            topology_type="abilene",
+        )
+        save_sb3_bundle(self.model, checkpoint_path, metadata)
         if self.verbose > 0:
-            print(f"\n[*] [Checkpoint @ {timestep:,} steps] Saved model to {checkpoint_path}")
+            print(f"\n[*] [Checkpoint @ {timestep:,} steps] Saved verified bundle to {checkpoint_path}")
 
         # Evaluate PPO checkpoint (raw unshielded policy to evaluate true learned behavior)
         class ModelWrapper:
@@ -364,10 +377,17 @@ def run_pilot_training(
     model.learn(total_timesteps=total_timesteps, callback=callback)
     training_time_sec = time.perf_counter() - start_time
 
-    # 5. Save Final Model Checkpoint
+    # 5. Save Final Model Bundle
     final_model_path = os.path.join(output_dir, "final_model.zip")
-    model.save(final_model_path)
-    print(f"\n[+] Final pilot model checkpoint saved to: {final_model_path}")
+    final_meta = build_sb3_checkpoint_metadata(
+        model,
+        algo="PPO",
+        policy_origin="pure_ppo",
+        env=train_env,
+        topology_type="abilene",
+    )
+    save_sb3_bundle(model, final_model_path, final_meta)
+    print(f"\n[+] Final pilot model bundle saved to: {final_model_path}")
 
     # 6. Safety-First Best Checkpoint Selection (exclude undefined savings from ranking)
     val_records = callback.validation_records
@@ -387,16 +407,14 @@ def run_pilot_training(
             f"Loss={format_metric(best_checkpoint['ppo']['mean_packet_loss_rate'], '.4f')}"
         )
         print(f"    - Efficiency: Energy Savings={format_metric(best_checkpoint['ppo']['energy_savings_percent'], '.2f', '%')} vs OSPF Baseline")
-        # Save as best_model.zip
+        # Promote complete verified bundle as best_model.zip
         best_source_path = best_checkpoint["checkpoint_path"]
-        import shutil
-        shutil.copyfile(best_source_path, best_dest_path)
-        print(f"    - Copied best model to: {best_dest_path}")
+        promote_bundle(best_source_path, best_dest_path)
+        print(f"    - Promoted best bundle to: {best_dest_path}")
     else:
         print("\n[!] VERIFIED SAFETY AUDIT: Zero checkpoints met strict QoS/SLA criteria (SLA <= 5%, Loss <= 1.5%).")
         print("    Following strict safety invariants: No model will be labeled as 'best_model.zip'.")
-        if os.path.exists(best_dest_path):
-            os.remove(best_dest_path)
+        remove_bundle(best_dest_path)
 
     # 7. Compile Final Pilot Report Data
     report_data = {

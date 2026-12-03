@@ -17,6 +17,7 @@ import pytest
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent
 from src.agents.evaluate import evaluate_agent
 from src.agents.live_trainer import LiveHeadToHeadArena
+from src.agents.rl_agent import GreenRLAgent
 from src.data.abilene_loader import AbileneDataLoader
 from src.env.green_network_env import GreenNetworkEnv
 from src.metrics import (
@@ -289,10 +290,22 @@ def test_baseline_fairness_identical_demands_and_consistent_accounting():
     )
 
 
-def test_live_arena_isolation_identical_demands_and_configured_duration():
+@pytest.fixture(scope="module")
+def arena_k4_models_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build one verified CPU PPO checkpoint bundle for loaded head-to-head arena tests."""
+    models_dir = tmp_path_factory.mktemp("arena_k4_models")
+    train_env = GreenNetworkEnv(topology_type="fattree_k4", k=4, max_steps_per_episode=32, training_mode=True)
+    agent = GreenRLAgent(env=train_env, algo="PPO", device="cpu", seed=42)
+    agent.train(total_timesteps=256, save_path=str(models_dir / "ppo_green_agent_fattree_k4.zip"))
+    return models_dir
+
+
+def test_live_arena_isolation_identical_demands_and_configured_duration(arena_k4_models_dir: Path):
     """J, K, M (MET-05). Arena envs have isolated mutable state, identical demand snapshots, and real duration_s."""
-    arena_a = LiveHeadToHeadArena(topology_type="fattree_k4", step_duration_s=300.0)
-    arena_b = LiveHeadToHeadArena(topology_type="fattree_k4", step_duration_s=300.0)
+    arena_a = LiveHeadToHeadArena(topology_type="fattree_k4", step_duration_s=300.0, models_dir=arena_k4_models_dir)
+    arena_b = LiveHeadToHeadArena(topology_type="fattree_k4", step_duration_s=300.0, models_dir=arena_k4_models_dir)
+    arena_a.load_rl_agent()
+    arena_b.load_rl_agent()
 
     # Mutable traffic generators must NEVER be aliased between OSPF and RL environments.
     assert arena_a.env_ospf.traffic_gen is not arena_a.env_rl.traffic_gen
@@ -463,9 +476,11 @@ def test_real_traffic_rejects_incompatible_explicit_step_duration(tmp_path: Path
 
 def test_arena_synchronized_episode_resets_asymmetric_termination_and_rng_progression(
     monkeypatch: pytest.MonkeyPatch,
+    arena_k4_models_dir: Path,
 ):
     """REV04-C5B. Arena resets both envs synchronously on truncation or asymmetric termination, keeping totals & RNG."""
-    arena = LiveHeadToHeadArena(topology_type="fattree_k4", step_duration_s=300.0)
+    arena = LiveHeadToHeadArena(topology_type="fattree_k4", step_duration_s=300.0, models_dir=arena_k4_models_dir)
+    arena.load_rl_agent()
     arena.env_ospf.max_steps_per_episode = 2
     arena.env_rl.max_steps_per_episode = 2
     arena.reset(seed=77)

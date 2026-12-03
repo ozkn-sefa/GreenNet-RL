@@ -14,26 +14,51 @@ if sys.platform.startswith("win"):
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from pathlib import Path
+from typing import Optional
+
 from src.env.green_network_env import GreenNetworkEnv
+from src.agents.live_trainer import resolve_existing_checkpoint
 from src.agents.rl_agent import GreenRLAgent
 from src.agents.evaluate import run_full_benchmark
 from src.metrics import format_metric
 
 
-def main():
+def load_benchmark_rl_agent(
+    env: GreenNetworkEnv,
+    *,
+    model_path: Optional[str] = None,
+    algo: Optional[str] = None,
+    models_dir: Optional[Path] = None,
+) -> GreenRLAgent:
+    """Resolve and load a validated fattree_k4 RL checkpoint without silent fallback."""
+    resolved_path, resolved_algo = resolve_existing_checkpoint(
+        "fattree_k4",
+        algo=algo,
+        explicit_path=model_path,
+        models_dir=models_dir,
+        confine_to_models_dir=True,
+    )
+    print(f"[*] Loading trained {resolved_algo} model from {resolved_path}...")
+    return GreenRLAgent(
+        env=env,
+        algo=resolved_algo,
+        model_path=str(resolved_path),
+        allow_heuristic_fallback=False,
+    )
+
+
+def main(
+    model_path: Optional[str] = None,
+    algo: Optional[str] = None,
+    models_dir: Optional[Path] = None,
+):
     print("=" * 60)
     print(" [*] GREEN SDN: RUNNING FULL BENCHMARK EVALUATION")
     print("=" * 60)
 
-    model_path = os.path.join("models", "ppo_green_agent.zip")
     env = GreenNetworkEnv(k=4, max_steps_per_episode=120)
-
-    if os.path.exists(model_path):
-        print(f"[*] Loading trained RL model from {model_path}...")
-        rl_agent = GreenRLAgent(env=env, algo="PPO", model_path=model_path)
-    else:
-        print("[!] Warning: Trained model not found, evaluating with initial policy...")
-        rl_agent = GreenRLAgent(env=env, algo="PPO")
+    rl_agent = load_benchmark_rl_agent(env, model_path=model_path, algo=algo, models_dir=models_dir)
 
     results = run_full_benchmark(rl_agent, num_steps=120, seed=123)
 

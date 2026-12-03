@@ -700,10 +700,10 @@ class GreenNetworkEnv(gym.Env):
                 if seed is not None:
                     self._eval_seed = int(seed)
                     traffic_seed = int(seed)
-                elif self._eval_seed is not None:
-                    traffic_seed = int(self.np_random.integers(0, 2**31 - 1))
                 else:
-                    traffic_seed = 42
+                    # Derive fresh implicit seeds from the env's isolated Gymnasium RNG
+                    # so consecutive unseeded evaluation resets never repeat seed=42.
+                    traffic_seed = int(self.np_random.integers(0, 2**31 - 1))
 
             intensity = float(options.get("intensity", intensity))
             profile = str(options.get("profile", profile))
@@ -1002,6 +1002,10 @@ class GreenNetworkEnv(gym.Env):
                 else:
                     estimated_safe_cores = 9
 
+                # Fat-Tree k=6 (9 cores): waste_penalty encodes symmetric deviation from the
+                # causally estimated safe core band — over-provisioning uses cfg["waste"] (3.5/core),
+                # while under-provisioning uses cfg["congestion"] (4.5/core) as a proactive capacity-
+                # deficit term distinct from reactive link-level congestion_penalty below.
                 waste_penalty = 0.0
                 if active_core_count > estimated_safe_cores:
                     waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
@@ -1010,8 +1014,16 @@ class GreenNetworkEnv(gym.Env):
                     waste_penalty = (estimated_safe_cores - active_core_count) * 4.5 * cfg["congestion"]
             else:
                 estimated_safe_cores = max(1, int(np.ceil(effective_demand_for_waste / 1100.0)))
+                # Gate excess-core waste penalty on core-incident backbone link utilization
+                # so unrelated intra-edge/access congestion cannot erase excess-core penalties.
+                core_set = set(self.core_switches)
+                backbone_utils = [
+                    u for (u_node, v_node), u in self.link_utilizations.items()
+                    if u_node in core_set or v_node in core_set
+                ]
+                backbone_max_util = max(backbone_utils) if backbone_utils else max_utilization
                 waste_penalty = 0.0
-                if active_core_count > estimated_safe_cores and max_utilization < 0.70:
+                if active_core_count > estimated_safe_cores and backbone_max_util < 0.70:
                     waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
 
         # Delay Penalty with SLA threshold (end-to-end, traffic-weighted, includes wake-up sync delay)

@@ -49,7 +49,7 @@
             <!-- Çalışma Modu -->
             <div class="mode-toggle-group">
                 <button class="mode-pill active" id="btn-mode-rl" onclick="setMode('RL')">
-                    <span class="dot dot-green"></span> 🤖 PPO Yapay Zeka
+                    <span class="dot dot-green" id="dot-mode-rl"></span> <span id="label-mode-rl">🤖 RL Politikası</span>
                 </button>
                 <button class="mode-pill" id="btn-mode-ospf" onclick="setMode('OSPF')">
                     <span class="dot dot-gray"></span> ⚡ OSPF (Tümü Açık)
@@ -258,6 +258,10 @@
                         <div class="meta-chip">
                             <span class="meta-lbl">🎛️ Açık Omurga:</span>
                             <span class="meta-num text-cyan" id="ai-meta-cores">--</span>
+                        </div>
+                        <div class="meta-chip">
+                            <span class="meta-lbl">🧭 Politika:</span>
+                            <span class="meta-num" id="ai-meta-policy">Yükleniyor</span>
                         </div>
                     </div>
                 </div>

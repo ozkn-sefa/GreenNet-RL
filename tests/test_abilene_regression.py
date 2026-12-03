@@ -104,9 +104,9 @@ def test_energy_model_assumptions_label():
 def test_abilene_act6_eee_vs_act7_ospf_power():
     """Verify that in link_level mode, Action 6 (EEE/LPI) saves power over Action 7 (OSPF legacy) with identical QoS."""
     env = GreenNetworkEnv(topology_type="abilene", green_mode="link_level", use_safety_filter=False)
-    env.reset()
+    env.reset(seed=42)
     _, _, _, _, info7 = env.step(7)
-    env.reset()
+    env.reset(seed=42)
     _, _, _, _, info6 = env.step(6)
     assert info7["total_power_w"] > info6["total_power_w"]
     assert info7["avg_delay_ms"] == pytest.approx(info6["avg_delay_ms"])
