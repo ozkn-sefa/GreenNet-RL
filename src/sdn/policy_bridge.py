@@ -118,14 +118,25 @@ class TelemetryCollector:
         """Same layout/normalization as GreenNetworkEnv._build_observation."""
         rates = self.link_rates_mbps()
         utils = [float(np.clip(rates[l] / self.link_capacity_mbps, 0.0, 2.0)) for l in env.links]
-        demand_env = self.demand_mbps() * (self.env_capacity_mbps / self.link_capacity_mbps)
-        core_set = set(env.core_switches)
-        core_load_mbps = sum(rates[l] for l in env.links if l[0] in core_set or l[1] in core_set)
-        inter_share = (core_load_mbps / 2.0) / self.demand_mbps() if self.demand_mbps() > 1e-9 else 0.0
+        raw_demand = self.demand_mbps()
+        noise_floor = max(0.05, 5e-4 * self.link_capacity_mbps)
+        if raw_demand <= noise_floor:
+            effective_demand = 0.0
+            inter_feat = 0.0
+        else:
+            effective_demand = raw_demand
+            demand_env_tmp = effective_demand * (self.env_capacity_mbps / self.link_capacity_mbps)
+            core_set = set(env.core_switches)
+            core_load_mbps = sum(rates[l] for l in env.links if l[0] in core_set or l[1] in core_set)
+            # Core links carry both ingress (agg->core) and egress (core->agg) legs of inter-pod traffic
+            core_ratio = float(np.clip((core_load_mbps / 2.0) / effective_demand, 0.0, 1.0))
+            # Match GreenNetworkEnv._build_observation inter-pod feature scale [0.0, 2.0]
+            inter_feat = float(np.clip(core_ratio * (0.35 + demand_env_tmp / 2200.0), 0.0, 2.0))
+        demand_env = effective_demand * (self.env_capacity_mbps / self.link_capacity_mbps)
         feats = [1.0 if c in active_cores else 0.0 for c in env.core_switches]
         feats += utils
         feats += [float(diurnal_factor), float(np.clip(demand_env / 10000.0, 0.0, 5.0)),
-                  float(np.clip(inter_share, 0.0, 2.0))]
+                  float(np.clip(inter_feat, 0.0, 2.0))]
         return np.array(feats, dtype=np.float32)
 
 
@@ -255,7 +266,15 @@ class PolicyBridge:
                          "stale-telemetry-failsafe")
             self.history.append(d)
             return d
-        diurnal = self._diurnal.get_diurnal_factor(self.virtual_step)
+        # Estimate diurnal traffic regime from real measured demand rather than an uncorrelated clock
+        raw_demand = self.collector.demand_mbps()
+        noise_floor = max(0.05, 5e-4 * self.collector.link_capacity_mbps)
+        demand_env = (
+            raw_demand * (self.collector.env_capacity_mbps / self.collector.link_capacity_mbps)
+            if raw_demand > noise_floor
+            else 0.0
+        )
+        diurnal = float(np.clip(0.30 + 0.90 * (demand_env / 3500.0), 0.30, 1.30))
         obs = self.collector.build_observation(self.env, self.active_cores(), diurnal)
         requested = int(self.agent.predict(obs, deterministic=True))
         safe, overridden = self.safety.filter(obs, requested)
