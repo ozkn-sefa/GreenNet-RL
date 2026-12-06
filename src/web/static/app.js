@@ -159,6 +159,31 @@ function updateSimDashboard(data) {
     activeTopologyType = data.topology_type || activeTopologyType;
     isLinkLevelMode = Boolean(data.is_link_level);
 
+    // Sync Dijital İkiz vs Canlı Mininet (OVS) badge & toggle state
+    const isLiveMininet = data.data_source === "live_mininet";
+    const btnSrcSim = document.getElementById("btn-src-sim");
+    const btnSrcMn = document.getElementById("btn-src-mininet");
+    if (btnSrcSim && btnSrcMn) {
+        btnSrcSim.classList.toggle("active", !isLiveMininet);
+        btnSrcMn.classList.toggle("active", isLiveMininet);
+    }
+    const statusEl = document.getElementById("ws-status");
+    const pulseEl = document.getElementById("global-pulse");
+    if (statusEl) {
+        if (isLiveMininet) {
+            if (data.mininet_connected) {
+                statusEl.textContent = `Canlı Mininet OpenFlow (${data.switches_connected}/${data.switches_expected} OVS)`;
+                if (pulseEl) pulseEl.style.background = "#06b6d4";
+            } else {
+                statusEl.textContent = "Canlı Mininet (Bekleniyor...)";
+                if (pulseEl) pulseEl.style.background = "#f59e0b";
+            }
+        } else {
+            statusEl.textContent = "Dijital İkiz (Simülasyon)";
+            if (pulseEl) pulseEl.style.background = "#10b981";
+        }
+    }
+
     const policyUi = formatPolicyIdentity(
         data.active_policy_type || "UNLOADED",
         Boolean(data.fallback_active),
@@ -851,19 +876,31 @@ if (canvas) {
 let savedSliderBeforeBurst = 85;
 
 // ================= 7. KONTROLLER & API ÇAĞRILARI =================
+function setDataSource(source) {
+    fetch(`/api/source/${source}`, { method: 'POST' })
+        .then(res => res.json())
+        .then(data => {
+            const isMn = data.source === "live_mininet";
+            const btnSrcSim = document.getElementById("btn-src-sim");
+            const btnSrcMn = document.getElementById("btn-src-mininet");
+            if (btnSrcSim && btnSrcMn) {
+                btnSrcSim.classList.toggle("active", !isMn);
+                btnSrcMn.classList.toggle("active", isMn);
+            }
+            if (data.telemetry) updateSimDashboard(data.telemetry);
+        })
+        .catch(err => console.error("Data source switch error:", err));
+}
+
 function setMode(mode) {
     fetch(`/api/mode/${mode}`, { method: 'POST' })
         .then(res => res.json())
         .then(data => {
             currentMode = data.mode;
-            document.querySelectorAll(".mode-pill").forEach(btn => btn.classList.remove("active"));
-            if (mode === "RL") {
-                const btn = document.getElementById("btn-mode-rl");
-                if (btn) btn.classList.add("active");
-            } else if (mode === "OSPF") {
-                const btn = document.getElementById("btn-mode-ospf");
-                if (btn) btn.classList.add("active");
-            }
+            const btnRl = document.getElementById("btn-mode-rl");
+            const btnOspf = document.getElementById("btn-mode-ospf");
+            if (btnRl) btnRl.classList.toggle("active", mode === "RL");
+            if (btnOspf) btnOspf.classList.toggle("active", mode === "OSPF");
             if (data.telemetry) updateSimDashboard(data.telemetry);
         });
 }

@@ -46,6 +46,16 @@
                 </select>
             </div>
 
+            <!-- Veri Kaynağı: Dijital İkiz vs Gerçek Mininet OpenFlow 1.3 -->
+            <div class="mode-toggle-group" title="Veri Kaynağı: Dijital İkiz Simülasyonu veya Gerçek Linux/Mininet OpenFlow 1.3">
+                <button class="mode-pill active" id="btn-src-sim" onclick="setDataSource('digital_twin')">
+                    <span class="dot dot-gray"></span> 🧪 Dijital İkiz
+                </button>
+                <button class="mode-pill" id="btn-src-mininet" onclick="setDataSource('live_mininet')">
+                    <span class="dot dot-green"></span> 🔌 Canlı Mininet (OVS)
+                </button>
+            </div>
+
             <!-- Çalışma Modu -->
             <div class="mode-toggle-group">
                 <button class="mode-pill active" id="btn-mode-rl" onclick="setMode('RL')">
@@ -71,9 +81,9 @@
         <div class="nav-right">
             <div class="slider-inline-box">
                 <span class="slider-val-tag" id="traffic-slider-val">100%</span>
-                <input type="range" id="traffic-slider" min="25" max="250" value="100" step="5"
+                <input type="range" id="traffic-slider" min="0" max="250" value="100" step="5"
                        oninput="onTrafficSliderInput(this.value)" onchange="onTrafficSliderChange(this.value)"
-                       title="Ağ Trafiği Yoğunluğu">
+                       title="Ağ Trafiği Yoğunluğu (0% Boşta -> 250% 3.5 Gbps)">
             </div>
 
             <button class="ai-drawer-toggle" id="btn-toggle-ai" onclick="toggleAiDrawer()" title="AI Karar Panelini Aç / Kapat">
@@ -279,6 +289,6 @@
         </aside>
     </main>
 
-    <script src="/static/app.js?v=3.0"></script>
+    <script src="/static/app.js?v=3.1"></script>
 </body>
 </html>
