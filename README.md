@@ -3,10 +3,10 @@
 **Pekiştirmeli Öğrenme ile Enerji Verimli Ağ Trafiği Optimizasyonu**
 
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
-[![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29.0-green.svg)](https://gymnasium.farama.org/)
-[![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-2.3.0-blueviolet.svg)](https://stable-baselines3.readthedocs.io/)
+[![Gymnasium](https://img.shields.io/badge/Gymnasium-1.x-green.svg)](https://gymnasium.farama.org/)
+[![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-2.9.2-blueviolet.svg)](https://stable-baselines3.readthedocs.io/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-red.svg)](https://pytorch.org/)
-[![Local Pytest](https://img.shields.io/badge/Local%20Pytest-122%20passed-brightgreen.svg)]()
+[![Hybrid DC Pytest](https://img.shields.io/badge/Hybrid%20DC%20%26%20RL%20Pytest-41%20passed-brightgreen.svg)]()
 
 ---
 
@@ -18,18 +18,19 @@
 5. [Çalıştırma, Eğitim ve Analiz Komutları](#5-çalıştırma-eğitim-ve-analiz-komutları)
 6. [Deneysel Bulgular: PPO v1 vs. PPO v2 Karşılaştırması](#6-deneysel-bulgular-ppo-v1-vs-ppo-v2-karşılaştırması)
 7. [Kontrollü QoS Kök Neden ve İyileştirme Deneyleri (Pilot v3 Temeli)](#7-kontrollü-qos-kök-neden-ve-iyileştirme-deneyleri-pilot-v3-temeli)
-8. [Akademik Sınırlar ve Bilinen Kısıtlar](#8-akademik-sınırlar-ve-bilinen-kısıtlar)
-9. [Teknik Revizyon Günlüğü](#9-teknik-revizyon-günlüğü)
-10. [Proje Dizin Yapısı](#10-proje-dizin-yapısı)
-11. [Geliştirme Yol Haritası](#11-geliştirme-yol-haritası)
+8. [Hibrit Veri Merkezi Trafiği (`hybrid_dc`), Doğrulanmış Bundle ve Görülmemiş Test Split Bulguları](#8-hibrit-veri-merkezi-trafiği-hybrid_dc-doğrulanmış-bundle-ve-görülmemiş-test-split-bulguları)
+9. [Akademik Sınırlar ve Bilinen Kısıtlar](#9-akademik-sınırlar-ve-bilinen-kısıtlar)
+10. [Teknik Revizyon Günlüğü](#10-teknik-revizyon-günlüğü)
+11. [Proje Dizin Yapısı](#11-proje-dizin-yapısı)
+12. [Geliştirme Yol Haritası](#12-geliştirme-yol-haritası)
 
 ---
 
 ## 1. Proje Hakkında
 
-**GreenNet-RL**, veri merkezi ağlarında (Data Center Networks - DCN) ve geniş alan ağlarında (WAN) dinamik trafik dalgalanmalarına uyum sağlayarak ağ omurgasındaki gereksiz anahtarları ve bağlantıları derin uyku (chassis deep-sleep) veya düşük güç durumuna (IEEE 802.3az EEE/LPI) geçiren, bunu yaparken Hizmet Kalitesi (QoS - Quality of Service) gereksinimlerini (gecikme, paket kaybı, SLA ihlali) koruyan bir **Pekiştirmeli Öğrenme (Reinforcement Learning - RL)** araştırma ortamıdır.
+**GreenNet-RL**, veri merkezi ağlarında (Data Center Networks - DCN) ve geniş alan ağlarında (WAN) dinamik trafik dalgalanmalarına uyum sağlayarak ağ omurgasındaki gereksiz anahtarları ve bağlantıları derin uyku (chassis deep-sleep) veya düşük güç durumuna (IEEE 802.3az EEE/LPI) geçiren, bunu yaparken Hizmet Kalitesi (QoS - Quality of Service) gereksinimlerini (gecikme, paket kaybı, SLA ihlali) koruyan bir **Pekiştirmeli Öğrenme (Reinforcement Learning - RL)** araştırma ve simülasyon çerçevesidir.
 
-Klasik yönlendirme mekanizmaları (OSPF/ECMP), ağ trafiği dip noktadayken dahi tüm omurga anahtarlarını tam kapasitede çalıştırarak ciddi bir enerji israfına yol açar. GreenNet-RL; **NetworkX** graf mimarisi, **Gymnasium** uyumlu MDP simülasyonu, **Stable-Baselines3 PPO** ajanı ve kural-tabanlı **SafeFilter** güvenlik mekanizmasını bir araya getirerek ağdaki enerji–QoS ödünleşimini (trade-off) çok amaçlı ödül optimizasyonu ile çözer.
+Klasik yönlendirme mekanizmaları (OSPF/ECMP), ağ trafiği dip noktadayken dahi tüm omurga anahtarlarını tam kapasitede çalıştırarak ciddi bir enerji israfına yol açar. GreenNet-RL; **NetworkX** graf mimarisi, **Gymnasium** uyumlu MDP simülasyonu, **Stable-Baselines3 (PPO ve DQN)** ajanları, **SafeFilter** güvenlik kalkanı, ampirik veri merkezi akış/küme izi hattı (`hybrid_dc`), SHA-256 doğrulamalı çoklu dosya checkpoint paketleri (`save_sb3_bundle`) ve saf Python SDN karar köprüsünü (`PolicyBridge`) bir araya getirerek enerji–QoS ödünleşimini (trade-off) sızıntısız bir deney protokolüyle çözer.
 
 ---
 
@@ -123,9 +124,10 @@ SafeFilter, ajanın önerdiği eylemin ($a_{\text{raw}}$) ağda tıkanıklık ve
 
 | Topoloji | Düğüm Sayısı | Anahtar Dağılımı | Bağlantı Sayısı | Bant Genişliği | Durum |
 |---|---|---|---|---|---|
-| **Fat-Tree k=4** | 20 Switch, 16 Host | 4 Core, 8 Aggregation, 8 Edge | 48 Link (32 omurga/pod + 16 host) | 1.0 Gbps / link (16 Gbps omurga bisection) | **PPO v1 ve v2 Pilotları Tamamlandı** (Genel QoS güvenlik hedefleri henüz karşılanmadı) |
-| **Fat-Tree k=6** | 45 Switch, 54 Host | 9 Core, 18 Aggregation, 18 Edge | 162 Link | 1.0 Gbps / link | **Altyapı Hazır (Henüz PPO Eğitimi Yapılmadı)** |
+| **Fat-Tree k=4** | 20 Switch, 16 Host | 4 Core, 8 Aggregation, 8 Edge | 48 Link (32 omurga/pod + 16 host) | 1.0 Gbps / link (16 Gbps omurga bisection) | **PPO v1/v2 Pilotları + `hybrid_dc` PPO (30K) & DQN (20K) Unseen Test Benchmark Tamamlandı** |
+| **Fat-Tree k=6** | 45 Switch, 54 Host | 9 Core, 18 Aggregation, 18 Edge | 162 Link | 1.0 Gbps / link | **Altyapı & Hibrit Yerellik Hazır (Henüz Uzun RL Eğitimi Yapılmadı)** |
 | **SNDlib Abilene** | 12 Router (PoP) | WAN Omurga Grafı | 30 Yönlü Link (15 Çift) | 2.5 Gbps / link | **Pilot Eğitildi** (48.096 gerçek talep matrisi) |
+| **NSFNET** | 14 Router (PoP) | WAN Omurga Grafı | 42 Yönlü Link (21 Çift) | 2.5 Gbps / link | **Topoloji & Trafik Uyumlu** |
 
 > [!IMPORTANT]
 > **Fat-Tree k=6 Durumu**: k=6 topolojisi kod mimarisinde, eylem haritalamasında ve test paketinde tam desteklenmektedir; ancak donanım ve süre sınırları gereği **k=6 üzerinde henüz uzun PPO eğitimi başlatılmamıştır**.
@@ -150,11 +152,13 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python -m pip install pytest
 
-# 4. Regresyon test paketini çalıştırın
-python -m pytest tests -q
+# 4. Hedefli RL, bundle ve hibrit trafik test paketini çalıştırın
+python -B -m pytest tests/test_dc_hybrid_traffic.py tests/test_hybrid_dc_step2.py tests/test_checkpoint_bundle.py tests/test_rl_correctness.py -q -p no:cacheprovider
 ```
 
-**Mevcut Test Durumu:** Tüm test paketi yerel ortamda çalıştırılmış ve eksiksiz olarak geçmiştir (**122 passed**; otomatik CI/CD entegrasyonu yerine yerel pytest koşturulmaktadır).
+**Mevcut Test Durumu (`RL-2`):**
+- Hibrit DCN trafik/split izolasyonu, Adım 2 PPO+DQN eğitim/benchmark/PolicyBridge, SHA-256 bundle doğrulaması ve RL doğruluk paketi (**41 passed**, 0 failed).
+- Tam depoda `REV-05` sonrası 250+ test geçmektedir; önceden mevcut `BLOCKER-3` (2 SafeFilter telemetri/zamanlama testi) ve yerel ham SNDlib Abilene dosyasına bağımlı `BLOCKER-4` (8 `test_abilene_loader.py` testi) şeffaf biçimde korunmaktadır.
 
 ---
 
@@ -192,6 +196,17 @@ python scripts/controlled_safefilter_experiment.py
 Mevcut model checkpoint kayıtlarını ham JSON sonuçlarıyla doğrulamak için:
 ```powershell
 python scripts/verify_checkpoint_tables.py
+```
+
+### F. Hibrit DCN Eğitimi (PPO & DQN) ve Görülmemiş `test` Split Kıyaslaması
+Ampirik akış dağılımları (`DCTCP_CDF`, `VL2_CDF`, `FB_CDF`) ve Alibaba `clusterdata` zaman serileri üzerinde sızıntısız `train`/`val`/`test` bölmesiyle sıfırdan PPO ve DQN eğitmek, SHA-256 doğrulamalı bundle yayınlamak (`save_sb3_bundle`), saf Python `PolicyBridge` uyumluluğunu doğrulamak ve görülmemiş `test` split üzerinde 5 politikayı kıyaslamak için:
+```powershell
+python -B scripts/train_and_benchmark_hybrid_dc.py `
+  --algos PPO DQN `
+  --ppo-timesteps 30000 `
+  --dqn-timesteps 20000 `
+  --eval-freq 5000 `
+  --output-dir artifacts/hybrid_dc_step2
 ```
 
 ---
@@ -264,7 +279,40 @@ PPO v3 eğitimine hazırlık sürecinde deneysel altyapı ve metrik tutarlılı�
 
 ---
 
-## 8. Akademik Sınırlar ve Bilinen Kısıtlar
+## 8. Hibrit Veri Merkezi Trafiği (`hybrid_dc`), Doğrulanmış Bundle ve Görülmemiş Test Split Bulguları
+
+Gerçek veri merkezi dinamiklerini simüle etmek amacıyla `src/data/dc_traffic_loader.py`, `src/network/traffic.py` ve `src/agents/hybrid_dc_pipeline.py` modülleriyle iki aşamalı bir hibrit trafik ve değerlendirme hattı kurulmuştur:
+
+### A. Veri Kaynakları, Yerellik ve Sızıntısız Split Tasarımı
+- **Ampirik Akış Boyutu CDF'leri (`empirical-traffic-gen-master`):** `DCTCP_CDF` (Web Search, 0–30 MB), `VL2_CDF` (Data Mining, 0–1 GB) ve `FB_CDF` (Facebook/Hadoop, 0–1 MB) dosyaları parçalı doğrusal ters-CDF örneklemesiyle (`EmpiricalFlowCDF`) okunur; büyük (elephant) akışlar çok adımlı kalıcı ömürlerle (`4–12` adım) simülasyonda taşınır.
+- **Küme Zamansal İzleri (`clusterdata-master`):** Sınırlı akış (bounded streaming) okuyucuları `pai_job_no_estimate_100K.csv` (7.7 gün, 2.207 adet 5 dakikalık pencere), `qps.tar.gz` (diskten açmadan doğrudan akış) ve `lora_request_trace.csv` izlerini normalize edilmiş günlük yük çarpanı, ani patlama (burst) bayrakları ve deterministik SHA-256 host ağırlıklarına dönüştürür.
+- **Fat-Tree Hiyerarşik Yerelliği (`LocalityConfig`):** `k=4` ve `k=6` için doğrudan **raf içi (`intra_rack`)**, **pod içi (`intra_pod`)** ve **podlar arası (`inter_pod`)** eşleştirme yapılır; WAN topolojileri (`Abilene`, `NSFNET`) için düz/WAN eşleştirmesine sorunsuz geçilir.
+- **Sızıntısız Kronolojik Split + Embargo + Seed İzolasyonu:** Kronolojik izler `train (%70)` / `val (%15)` / `test (%15)` olarak ayrılır; sınırlar arasına `embargo_steps=4` (20 dk) tampon boşluğu bırakılır ve ayrık seed aralıkları (`train: [0, 50_000)`, `val: [60_000, 70_000)`, `test: [70_000, 80_000)`) zorunlu tutulur.
+
+### B. Doğrulanmış Checkpoint Paketleri ve `PolicyBridge` Uyumluluğu
+- **PPO (`30.208` adım, CPU, `val` seçimi `20.000`. adım):** `artifacts/hybrid_dc_step2/ppo_hybrid_dc_fattree_k4.zip` (`model` + `vecnormalize.pkl` + SHA-256 `metadata.json`, `policy_origin: pure_ppo`).
+- **DQN (`20.000` adım, CPU, `val` seçimi `10.000`. adım):** `artifacts/hybrid_dc_step2/dqn_hybrid_dc_fattree_k4.zip` (`model` + `replay_buffer.pkl` + SHA-256 `metadata.json`, `policy_origin: pure_dqn`).
+- Her iki doğrulanmış paket, harici Mininet/Ryu bağımlılığı olmadan saf Python `src/sdn/policy_bridge.py` (`TelemetryCollector` + `PolicyBridge.decide/make_plan/verify_plan`) üzerinden çalıştırılarak tüm host çiftlerinde erişilebilirlik ve döngüsüzlük açısından doğrulanmıştır (`all_plans_verified=True`).
+
+### C. Görülmemiş `test` Split Kıyaslama Sonuçları (`Seeds [70_000, 80_000)`, Global Pencereler `[1876, 2207)`)
+4 sabit rejim (`Low_WebSearch`, `Normal_HybridDC`, `Heavy_DataMining`, `Burst_HybridDC` — toplam 240 adım, özdeş seed ve trafik akışları) ortalaması (`artifacts/hybrid_dc_step2/step2_hybrid_dc_report.json`):
+
+| Politika | Ort. Güç (W) | Enerji Tasarrufu (%) | Ort. Gecikme (ms) | P95 Gecikme (ms) | Paket Kaybı (%) | SLA İhlali (%) | SafeFilter Override (%) | Switch Toggle | Ort. Epizot Ödülü |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **OSPF** | 3191.69 | 0.00% | 14.238 | 31.097 | 22.4720% | 50.41% | 0.00% | 0 | -8153.86 |
+| **Static Heuristic** | 2984.36 | 6.48% | 15.415 | 35.761 | 24.3954% | 54.17% | 0.00% | 258 | -8489.97 |
+| **Threshold** | 2947.04 | 7.94% | 15.050 | 35.563 | 24.5697% | 56.25% | 0.00% | 94 | -8161.73 |
+| **PPO (Raw)** | 2974.68 | 6.91% | 15.244 | 35.522 | 25.0153% | 55.42% | 0.00% | 265 | -8450.37 |
+| **PPO + SafeFilter** | 3117.76 | 2.39% | 14.358 | 32.288 | 22.6439% | 51.25% | 53.33% | 124 | -8057.95 |
+| **DQN (Raw)** | 2918.40 | 8.84% | 15.439 | 36.326 | 25.2179% | 59.58% | 0.00% | 180 | -8349.34 |
+| **DQN + SafeFilter** | 3086.09 | 3.42% | 14.448 | 32.356 | 22.8281% | 52.50% | 50.00% | 132 | **-8024.08** |
+
+> [!NOTE]
+> **Özet Yorum:** `DQN + SafeFilter` (`-8024.08`) ve `PPO + SafeFilter` (`-8057.95`) görülmemiş test split'inde tüm baz çizgilerden daha yüksek toplam ödül üretmiştir. `Low_WebSearch` rejiminde `DQN + SafeFilter` **%7.62** enerji tasarrufu sağlarken paket kaybını OSPF ile neredeyse özdeş (`2.02%` vs `2.00%`) tutmuştur. `Burst_HybridDC` rejiminde ise 1 Gbps Fat-Tree `k=4` bağlantıları OSPF altında dahi doygunluğa ulaştığından her iki SafeFilter politikası anında tam kapasiteye geçerek sıfır ek kayıp/gecikme üretmiştir.
+
+---
+
+## 9. Akademik Sınırlar ve Bilinen Kısıtlar
 
 1. **Donanım Doğrulaması Yoktur**: Güç modeli (IEEE 802.3az EEE/LPI, 12W aktif, 1W LPI, 0W uyku) analitik bir simülasyondur; fiziksel wattmetre veya gerçek anahtar donanımında ölçülmemiştir.
 2. **Genel `best_model.zip` Bulunmamaktadır**: Projenin katı güvenlik kriterleri (`overall_loss <= 1.5%`, `burst_loss <= 2.5%`, `overall_sla <= 5.0%`) aşırı yük stres testleri nedeniyle karşılanamadığından hiçbir checkpoint yanıltıcı şekilde en iyi model olarak kopyalanmamıştır (`best_checkpoint_step = null`).
@@ -274,7 +322,7 @@ PPO v3 eğitimine hazırlık sürecinde deneysel altyapı ve metrik tutarlılı�
 
 ---
 
-## 9. Teknik Revizyon Günlüğü
+## 10. Teknik Revizyon Günlüğü
 
 Projenin tüm deneysel kronolojisi, matematiksel hata düzeltmeleri ve kök neden analizleri aşağıdaki teknik günlükte kayıt altına alınmıştır:
 
@@ -288,25 +336,35 @@ Projenin tüm deneysel kronolojisi, matematiksel hata düzeltmeleri ve kök nede
 
 ---
 
-## 10. Proje Dizin Yapısı
+## 11. Proje Dizin Yapısı
 
 ```text
 GreenNet-RL/
 ├── src/
 │   ├── env/
-│   │   ├── green_network_env.py       # Gymnasium ağ simülasyon ortamı & ödül motoru
-│   │   └── safety_filter.py           # Kural tabanlı SLA ve doluluk güvenlik filtresi
+│   │   └── green_network_env.py       # Gymnasium ağ simülasyon ortamı, ödül motoru & SafeFilter
 │   ├── network/
 │   │   ├── topology.py                # FatTree (k=4, k=6), Abilene ve NSFNET modelleri
 │   │   ├── power_model.py             # EEE/LPI, şasi uyku ve geçiş enerjisi modeli
-│   │   └── traffic.py                 # Sentetik trafik üretici (Diurnal, Pareto, Burst)
+│   │   └── traffic.py                 # Sentetik ve hibrit DCN (ampirik CDF + yerellik) trafik üretici
+│   ├── data/
+│   │   ├── abilene_loader.py          # SNDlib Abilene gerçek trafik matrisi yükleyici
+│   │   └── dc_traffic_loader.py       # Ampirik CDF, clusterdata akış okuyucu & sızıntısız split yöneticisi
 │   ├── agents/
 │   │   ├── rl_agent.py                # Stable-Baselines3 PPO & DQN sarıcıları
+│   │   ├── checkpoint_bundle.py       # SHA-256 doğrulamalı çoklu dosya checkpoint bundle motoru
+│   │   ├── hybrid_dc_pipeline.py      # Hibrit DCN eğitim, validasyon seçimi, test benchmark & PolicyBridge testi
+│   │   ├── safety.py                  # SafeAgent ve TelemetrySafetyFilter güvenlik katmanları
+│   │   ├── evaluate.py                # Birleşik metrik motoru ile değerlendirme yardımcıları
 │   │   └── baselines.py               # OSPF/ECMP, Static Diurnal ve Threshold ajanları
+│   ├── sdn/
+│   │   ├── policy_bridge.py           # Saf Python OpenFlow telemetri -> karar -> erişilebilirlik plan köprüsü
+│   │   ├── controller.py              # SDN denetleyici yardımcıları
+│   │   └── mininet_exporter.py        # İsteğe bağlı Mininet topoloji dışa aktarıcı
 │   └── web/
-│       ├── server.py                  # FastAPI & WebSocket telemetri sunucusu
-│       └── static/                    # Simülasyon izleme web arayüzü
+│       └── server.py                  # FastAPI & WebSocket telemetri sunucusu
 ├── scripts/
+│   ├── train_and_benchmark_hybrid_dc.py # Adım 2: Hibrit DCN PPO/DQN eğitim & unseen test benchmark CLI
 │   ├── train_pilot_fattree_k4.py      # Fat-Tree k=4 PPO eğitim ve validasyon betiği
 │   ├── train_pilot_abilene.py         # SNDlib Abilene PPO pilot eğitimi
 │   ├── diagnose_k4_qos.py             # Checkpoint ve adım bazında QoS teşhis betiği
@@ -314,13 +372,14 @@ GreenNet-RL/
 │   ├── verify_checkpoint_tables.py    # Checkpoint JSON doğrulama yardımcısı
 │   └── benchmark_ppo_device.py        # CPU vs. GPU eğitim hız karşılaştırması
 ├── tests/
-│   ├── test_qos.py                    # QoS, telemetri gecikmesi ve headroom testleri
-│   ├── test_action_mapping.py         # Topoloji ve eylem haritalama testleri
-│   ├── test_telemetry_normalization.py# VecNormalize ve Monitor regresyon testleri
-│   └── test_energy.py                 # Güç ve geçiş enerjisi modelleri testleri
-├── models/                            # Checkpoint ve normalizasyon dosyaları (Gitignore)
-├── results/                           # Doğrulanmış deney sonuçları (JSON)
-├── data/                              # SNDlib Abilene veri seti (Gitignore)
+│   ├── test_dc_hybrid_traffic.py      # Ampirik CDF, clusterdata, Fat-Tree yerellik ve split izolasyon testleri
+│   ├── test_hybrid_dc_step2.py        # Adım 2 PPO/DQN eğitim, bundle, unseen test ve PolicyBridge testleri
+│   ├── test_checkpoint_bundle.py      # SHA-256 bundle doğrulama, geri alma ve uyumluluk testleri
+│   ├── test_rl_correctness.py         # RNG izolasyonu, resume/warm-start ve ödül yönü testleri
+│   └── test_metrics_engine.py         # Birleşik enerji, gecikme ve karbon metrik testleri
+├── models/                            # Önceden eğitilmiş temel SB3 modelleri (.zip)
+├── artifacts/                         # Yeni deneylerin yalıtılmış doğrulanmış bundle ve JSON raporları (hybrid_dc_step2/)
+├── results/                           # Tarihsel doğrulanmış deney sonuçları (JSON/grafikler)
 ├── run.py                             # Ana simülatör ve web sunucu başlatıcı
 ├── requirements.txt                   # Proje bağımlılıkları
 ├── REVISION_LOG.md                    # Ayrıntılı teknik revizyon ve deney günlüğü
@@ -329,7 +388,7 @@ GreenNet-RL/
 
 ---
 
-## 11. Geliştirme Yol Haritası
+## 12. Geliştirme Yol Haritası
 
 ```mermaid
 timeline
@@ -337,7 +396,8 @@ timeline
     19 Ekim 2026 : SNDlib Abilene Veri Entegrasyonu : Kronolojik Train-Val-Test bölmesi : Ağ topolojisi ve gerçek veri hattı
     23 Ekim 2026 : Abilene 100K Pilot ve Kök Neden : Router uyku kısıtları : Fat-Tree k=4 PPO v1 İlk Pilot (Value loss 1.07e8)
     24 Ekim 2026 : Fat-Tree k=4 PPO v2 Pilot : VecNormalize ve Monitor ile stabilizasyon : QoS kök neden analizi ve çevrimdışı dinamik headroom testleri
-    Gelecek Aşama : Pilot v3 Deneyi : Dinamik headroom ve override cezası ile uçtan uca PPO eğitimi : Fat-Tree k=6 ölçekleme analizi
+    Aralık 2026 : REV-05 & Hibrit DCN (Adım 1-2) : SHA-256 doğrulamalı checkpoint bundle ve RNG izolasyonu : Ampirik CDF + clusterdata hibrit trafiği : Sıfırdan PPO & DQN eğitimi, PolicyBridge doğrulaması ve unseen test benchmark
+    Gelecek Aşama : Uzun Ufuklu Eğitim ve Ölçekleme : 100K+ adım hibrit DCN eğitimi : Fat-Tree k=6 ölçekleme analizi ve BLOCKER-3/RL-05 telemetri hizalaması
 ```
 
 ---

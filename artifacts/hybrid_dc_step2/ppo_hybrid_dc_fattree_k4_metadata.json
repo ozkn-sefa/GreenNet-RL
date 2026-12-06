@@ -1,0 +1,56 @@
+{
+  "action_space_n": 8,
+  "algo": "PPO",
+  "bundle": {
+    "bundle_id": "591c8b8c21f04e23a2e0aa55a2dd21b6",
+    "components": {
+      "model": {
+        "bytes": 615639,
+        "sha256": "b3d3f288ea8dcc89374f220f7b36fd7e1c7af5dd20c54fa3512112e929f03dab"
+      },
+      "vecnormalize": {
+        "bytes": 2163,
+        "sha256": "147a04afb67bf21afc3b89a1275a86dbea23c892e68449e5d9b200638fde6d40"
+      }
+    },
+    "created_utc": "2026-12-06T11:45:48.122198+00:00",
+    "schema_version": 1
+  },
+  "gamma": 0.98,
+  "green_mode": "switch_sleep",
+  "has_replay_buffer": false,
+  "learning_rate": 0.0003,
+  "norm_obs": false,
+  "norm_reward": true,
+  "num_timesteps": 20000,
+  "observation_space_shape": [
+    55
+  ],
+  "policy_origin": "pure_ppo",
+  "promoted_from": {
+    "bundle_id": "ad7e8d43fdc34c81aea974c3c67d754d",
+    "source": "ppo_step_20000.zip"
+  },
+  "reward_cfg": {
+    "congestion": 1.0,
+    "delay": 1.0,
+    "energy": 1.0,
+    "loss": 1.0,
+    "override": 1.0,
+    "switching": 1.0,
+    "wakeup": 1.0,
+    "waste": 1.0
+  },
+  "reward_scale": 1.0,
+  "schema_version": 2,
+  "topology_type": "fattree_k4",
+  "use_vec_normalize": true,
+  "vecnormalize_config": {
+    "clip_obs": 10.0,
+    "clip_reward": null,
+    "epsilon": 1e-08,
+    "gamma": 0.98,
+    "norm_obs": false,
+    "norm_reward": true
+  }
+}
