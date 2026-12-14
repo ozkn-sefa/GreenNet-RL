@@ -1,0 +1,12 @@
+services:
+  greennet-rl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: greennet-rl
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped

@@ -33,6 +33,9 @@
     "loss_weight": 5.0,
     "override_penalty_weight": 0.0,
     "reward_scale": 1.0,
+    "carbon_aware_enabled": false,
+    "carbon_intensity_weight": 0.0,
+    "carbon_intensity_reference_g_per_kwh": 400.0,
     "weights": {
       "energy": 1.0,
       "waste": 1.0,

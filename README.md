@@ -151,7 +151,16 @@ python run.py --host 127.0.0.1 --port 8000
 ```
 - Tarayıcıda `http://127.0.0.1:8000` adresini açarak doğrulanmış `models/ppo_green_agent_fattree_k4.zip` paketi ile OSPF referansının eşzamanlı canlı karşılaştırmasını (Head-to-Head Arena), bağlantı yüklerini ve enerji/karbon tasarrufunu izleyebilirsiniz.
 
-### D. Tekrarlanabilir Deney ve Ablasyon Altyapısı (`REV-08`)
+### D. Docker ile Çalıştırma
+
+Tüm 3 doğrulanmış topoloji (`fattree_k4`, `fattree_k6`, `nsfnet`) ve REV-05 SHA-256 paketleriyle tek komutta kapsayıcı içinde başlatmak için:
+
+```powershell
+docker compose up --build
+```
+- Kapsayıcı ayağa kalktığında web arayüzüne `http://127.0.0.1:8000` adresinden erişebilirsiniz.
+
+### E. Tekrarlanabilir Deney ve Ablasyon Altyapısı (`REV-08`)
 
 ```powershell
 # 1. Varsayılan güvenli Dry-Run (Deney matrisini, tohum izolasyonunu ve git SHA bilgisini doğrular)

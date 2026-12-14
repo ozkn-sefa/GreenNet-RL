@@ -26,6 +26,9 @@ class GreenRewardEngine:
         sla_delay_ms: float,
         min_dwell_steps: int,
         override_penalty_weight: float,
+        carbon_aware_enabled: bool = False,
+        carbon_intensity_weight: float = 0.0,
+        carbon_intensity_reference_g_per_kwh: float = 400.0,
     ) -> None:
         self.reward_cfg = dict(reward_cfg)
         self.reward_scale = float(reward_scale)
@@ -35,9 +38,34 @@ class GreenRewardEngine:
         self.sla_delay_ms = float(sla_delay_ms)
         self.min_dwell_steps = int(min_dwell_steps)
         self.override_penalty_weight = float(override_penalty_weight)
+        self.carbon_aware_enabled = bool(carbon_aware_enabled)
+        ci_w = float(carbon_intensity_weight)
+        if not np.isfinite(ci_w) or ci_w < 0.0:
+            raise ValueError(f"carbon_intensity_weight must be finite and non-negative, got {carbon_intensity_weight!r}.")
+        ci_ref = float(carbon_intensity_reference_g_per_kwh)
+        if not np.isfinite(ci_ref) or ci_ref <= 0.0:
+            raise ValueError(
+                f"carbon_intensity_reference_g_per_kwh must be finite and positive, got {carbon_intensity_reference_g_per_kwh!r}."
+            )
+        self.carbon_intensity_weight = ci_w
+        self.carbon_intensity_reference_g_per_kwh = ci_ref
         self.coeffs: Dict[str, float] = {
             str(k): float(v) for k, v in get_config_section("reward")["coefficients"].items()
         }
+
+    def compute_carbon_multiplier(self, carbon_intensity_g_per_kwh: Optional[float] = None) -> float:
+        """Compute bounded monotonic carbon multiplier (>= 1.0; exactly 1.0 when disabled)."""
+        if not self.carbon_aware_enabled or self.carbon_intensity_weight <= 0.0:
+            return 1.0
+        ci = (
+            self.carbon_intensity_reference_g_per_kwh
+            if carbon_intensity_g_per_kwh is None
+            else float(carbon_intensity_g_per_kwh)
+        )
+        if not np.isfinite(ci) or ci < 0.0:
+            raise ValueError(f"carbon_intensity_g_per_kwh must be finite and non-negative, got {carbon_intensity_g_per_kwh!r}.")
+        excess_ratio = max(0.0, (ci - self.carbon_intensity_reference_g_per_kwh) / self.carbon_intensity_reference_g_per_kwh)
+        return float(1.0 + self.carbon_intensity_weight * excess_ratio)
 
     @staticmethod
     def _estimate_k6_safe_cores(decision_demand: float) -> int:
@@ -80,6 +108,7 @@ class GreenRewardEngine:
         switch_wakeups: int,
         port_wakeups: int,
         traffic_growth_rate: float,
+        carbon_intensity_g_per_kwh: Optional[float] = None,
     ) -> Tuple[float, Dict[str, float]]:
         """Compute scalar step reward and full ``reward_components`` dictionary."""
         cfg = self.reward_cfg
@@ -117,6 +146,11 @@ class GreenRewardEngine:
                 waste_penalty = 0.0
                 if active_core_count > estimated_safe_cores and backbone_max_util < 0.70:
                     waste_penalty = (active_core_count - estimated_safe_cores) * c["waste_penalty_per_core"] * cfg["waste"]
+
+        carbon_multiplier = self.compute_carbon_multiplier(carbon_intensity_g_per_kwh)
+        if carbon_multiplier != 1.0:
+            energy_reward = float(energy_reward * carbon_multiplier)
+            waste_penalty = float(waste_penalty * carbon_multiplier)
 
         delay_penalty = (avg_delay_ms / c["delay_norm_ms"]) * self.delay_weight * cfg["delay"]
         if avg_delay_ms > self.sla_delay_ms:
@@ -167,6 +201,7 @@ class GreenRewardEngine:
             "wakeup_penalty": float(wakeup_penalty),
             "port_wakeup_penalty": float(port_wakeup_penalty),
             "override_penalty": float(override_penalty),
+            "carbon_multiplier": float(carbon_multiplier),
             "net_reward": float(reward),
         }
         return reward, components

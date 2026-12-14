@@ -124,6 +124,9 @@ class GreenNetworkEnv(gym.Env):
         hybrid_locality_config: Optional[LocalityConfig] = None,
         hybrid_profile: str = "hybrid_dc",
         hybrid_empirical_root: Optional[str] = None,
+        carbon_aware_enabled: Optional[bool] = None,
+        carbon_intensity_weight: Optional[float] = None,
+        carbon_intensity_reference_g_per_kwh: Optional[float] = None,
     ):
         super().__init__()
 
@@ -203,6 +206,21 @@ class GreenNetworkEnv(gym.Env):
         self.safety_headroom = safety_headroom
         self.use_dynamic_headroom = bool(use_dynamic_headroom)
         self.override_penalty_weight = float(override_penalty_weight)
+        self.carbon_aware_enabled = (
+            bool(rew_cfg.get("carbon_aware_enabled", False))
+            if carbon_aware_enabled is None
+            else bool(carbon_aware_enabled)
+        )
+        self.carbon_intensity_weight = (
+            float(rew_cfg.get("carbon_intensity_weight", 0.0))
+            if carbon_intensity_weight is None
+            else float(carbon_intensity_weight)
+        )
+        self.carbon_intensity_reference_g_per_kwh = (
+            float(rew_cfg.get("carbon_intensity_reference_g_per_kwh", 400.0))
+            if carbon_intensity_reference_g_per_kwh is None
+            else float(carbon_intensity_reference_g_per_kwh)
+        )
         self._prev_step_demands_total: Optional[float] = None
 
         # Real & hybrid datacenter traffic integration
@@ -295,6 +313,9 @@ class GreenNetworkEnv(gym.Env):
             sla_delay_ms=self.sla_delay_ms,
             min_dwell_steps=self.min_dwell_steps,
             override_penalty_weight=self.override_penalty_weight,
+            carbon_aware_enabled=self.carbon_aware_enabled,
+            carbon_intensity_weight=self.carbon_intensity_weight,
+            carbon_intensity_reference_g_per_kwh=self.carbon_intensity_reference_g_per_kwh,
         )
 
         # Build topology-aware graduated core action sets (or link-level sleep sets for WAN)
@@ -830,8 +851,10 @@ class GreenNetworkEnv(gym.Env):
             "wakeup_penalty": 0.0,
             "port_wakeup_penalty": 0.0,
             "override_penalty": 0.0,
+            "carbon_multiplier": 1.0,
             "net_reward": 0.0,
         }
+        info["carbon_multiplier"] = 1.0
         if self.traffic_source == "real":
             info["real_split"] = self.real_traffic_split
             if self.real_source is not None:
@@ -1073,6 +1096,12 @@ class GreenNetworkEnv(gym.Env):
         self.reward_engine.reward_cfg = dict(self.reward_cfg)
         self.reward_engine.reward_scale = float(self.reward_scale)
         self.reward_engine.override_penalty_weight = float(self.override_penalty_weight)
+        self.reward_engine.carbon_aware_enabled = bool(self.carbon_aware_enabled)
+        self.reward_engine.carbon_intensity_weight = float(self.carbon_intensity_weight)
+        self.reward_engine.carbon_intensity_reference_g_per_kwh = float(self.carbon_intensity_reference_g_per_kwh)
+        step_carbon_intensity = float(
+            carbon_metrics.get("carbon_intensity_g_kwh", self.carbon_intensity_reference_g_per_kwh)
+        )
         total_backbone_links = max(1.0, float(len(self.sleeping_links[0]) if self.sleeping_links[0] else len(self.links)))
         reward, reward_components = self.reward_engine.compute(
             is_link_level=bool(getattr(self, "is_link_level", False)),
@@ -1095,6 +1124,7 @@ class GreenNetworkEnv(gym.Env):
             switch_wakeups=int(trans["switch_wakeups"]),
             port_wakeups=int(trans.get("port_wakeups", 0)),
             traffic_growth_rate=self.last_traffic_growth_rate,
+            carbon_intensity_g_per_kwh=step_carbon_intensity,
         )
         self.prev_action = self.current_action
 
@@ -1153,6 +1183,7 @@ class GreenNetworkEnv(gym.Env):
             "traffic_growth_rate": round(self.last_traffic_growth_rate, 3),
             "predicted_next_demand_mbps": self.predicted_next_demand_mbps,
             "carbon_metrics": carbon_metrics,
+            "carbon_multiplier": float(reward_components["carbon_multiplier"]),
             "action_changed": bool(action_changed),
             "episode_switch_toggles": int(self.episode_switch_toggles),
             "episode_action_changes": int(self.episode_action_changes),
