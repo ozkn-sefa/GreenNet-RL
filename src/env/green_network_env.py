@@ -11,7 +11,17 @@ from typing import Dict, List, Tuple, Any, Optional, Iterable, FrozenSet, Sequen
 
 from src.network.topology import FatTreeTopology, TopologyFactory
 from src.network.power_model import NetworkPowerModel, SwitchPowerProfile, joules_to_kwh
-from src.network.traffic import TrafficGenerator, FlowDemand
+from src.network.traffic import TrafficGenerator, FlowDemand, LocalityConfig
+from src.data.dc_traffic_loader import (
+    EmpiricalFlowCDF,
+    TemporalTraceSplit,
+    build_alibaba_cluster_envelope,
+    get_seed_ranges,
+    resolve_empirical_cdf,
+    split_temporal_trace,
+    validate_seed_for_split,
+    validate_split_name,
+)
 from src.env.routing_engine import FlowRoutingEngine, queue_delay_ms
 from src.env.reward_engine import GreenRewardEngine
 from src.config import get_config_section, load_config
@@ -107,6 +117,13 @@ class GreenNetworkEnv(gym.Env):
         min_dwell_steps: Optional[int] = None,
         use_dynamic_headroom: bool = False,
         override_penalty_weight: Optional[float] = None,
+        traffic_split: Optional[str] = None,
+        hybrid_temporal_split: Optional[TemporalTraceSplit] = None,
+        hybrid_empirical_cdf: Optional[EmpiricalFlowCDF] = None,
+        hybrid_cdf_name: Optional[str] = None,
+        hybrid_locality_config: Optional[LocalityConfig] = None,
+        hybrid_profile: str = "hybrid_dc",
+        hybrid_empirical_root: Optional[str] = None,
     ):
         super().__init__()
 
@@ -188,13 +205,31 @@ class GreenNetworkEnv(gym.Env):
         self.override_penalty_weight = float(override_penalty_weight)
         self._prev_step_demands_total: Optional[float] = None
 
-        # Real traffic integration
+        # Real & hybrid datacenter traffic integration
         self.traffic_source = str(traffic_source).lower()
-        if self.traffic_source not in {"synthetic", "real"}:
-            raise ValueError(f"Unsupported traffic_source '{traffic_source}'. Expected 'synthetic' or 'real'.")
+        if self.traffic_source not in {"synthetic", "real", "hybrid_dc"}:
+            raise ValueError(
+                f"Unsupported traffic_source '{traffic_source}'. Expected 'synthetic', 'real', or 'hybrid_dc'."
+            )
         self.real_traffic_loader = real_traffic_loader
-        self.real_traffic_split = str(real_traffic_split).lower()
+        effective_split = traffic_split if traffic_split is not None else real_traffic_split
+        self.real_traffic_split = str(effective_split).lower()
+        self.traffic_split = self.real_traffic_split
         self.real_traffic_loop = bool(real_traffic_loop)
+        self.hybrid_temporal_split = hybrid_temporal_split
+        self.hybrid_empirical_cdf = (
+            hybrid_empirical_cdf
+            if hybrid_empirical_cdf is not None
+            else (
+                resolve_empirical_cdf(hybrid_cdf_name, root_dir=hybrid_empirical_root, allow_fallback=True)
+                if hybrid_cdf_name is not None
+                else None
+            )
+        )
+        self.hybrid_locality_config = hybrid_locality_config
+        self.hybrid_profile = str(hybrid_profile)
+        self.hybrid_empirical_root = hybrid_empirical_root
+        self._builtin_hybrid_splits: Optional[Dict[str, TemporalTraceSplit]] = None
         self.real_source: Optional[Any] = None
         if self.traffic_source == "real" or self.real_traffic_loader is not None:
             self._init_real_traffic_source()
@@ -659,11 +694,15 @@ class GreenNetworkEnv(gym.Env):
 
         if "traffic_source" in options:
             requested_source = str(options["traffic_source"]).lower()
-            if requested_source not in {"synthetic", "real"}:
-                raise ValueError(f"Unsupported traffic_source '{options['traffic_source']}'. Expected 'synthetic' or 'real'.")
+            if requested_source not in {"synthetic", "real", "hybrid_dc"}:
+                raise ValueError(
+                    f"Unsupported traffic_source '{options['traffic_source']}'. "
+                    "Expected 'synthetic', 'real', or 'hybrid_dc'."
+                )
             self.traffic_source = requested_source
         if "split" in options:
             self.real_traffic_split = str(options["split"]).lower()
+            self.traffic_split = self.real_traffic_split
 
         if self.traffic_source == "real":
             # Strictly use real traffic data with validated split boundaries and continuity
@@ -672,6 +711,59 @@ class GreenNetworkEnv(gym.Env):
             self._sync_and_validate_step_duration()
             start_step = self._select_real_episode_start(options)
             self.real_source.reset(start_step=start_step, window_length=self.max_steps_per_episode)
+        elif self.traffic_source == "hybrid_dc":
+            self._sync_and_validate_step_duration()
+            active_split_name = (
+                self.hybrid_temporal_split.split_name
+                if self.hybrid_temporal_split is not None and "split" not in options
+                else validate_split_name(self.real_traffic_split)
+            )
+            active_temporal_split = self.hybrid_temporal_split
+            if active_temporal_split is None or active_temporal_split.split_name != active_split_name:
+                if self._builtin_hybrid_splits is None:
+                    self._builtin_hybrid_splits = split_temporal_trace(build_alibaba_cluster_envelope())
+                active_temporal_split = self._builtin_hybrid_splits[active_split_name]
+
+            lo_seed, hi_seed = get_seed_ranges()[active_split_name]
+            if seed is not None:
+                traffic_seed = validate_seed_for_split(int(seed), active_split_name)
+                self._eval_seed = traffic_seed
+            else:
+                traffic_seed = int(self.np_random.integers(lo_seed, hi_seed))
+
+            if "step" in options:
+                t_start = int(options["step"])
+            elif self.training_mode:
+                max_start = max(1, active_temporal_split.length - self.max_steps_per_episode + 1)
+                t_start = int(self.np_random.integers(0, max_start))
+            else:
+                t_start = 0
+
+            intensity = float(
+                options.get(
+                    "intensity",
+                    float(self.np_random.uniform(0.60, 1.60)) if self.training_mode else 1.0,
+                )
+            )
+            profile = str(options.get("profile", self.hybrid_profile))
+            burst = bool(options.get("burst", False))
+
+            self.traffic_gen = TrafficGenerator(
+                hosts=self.topology.hosts,
+                seed=traffic_seed,
+                empirical_cdf=self.hybrid_empirical_cdf,
+                temporal_split=active_temporal_split,
+                locality_config=self.hybrid_locality_config,
+                split=active_split_name,
+                enforce_split_seed=True,
+                empirical_data_root=self.hybrid_empirical_root,
+                allow_cdf_fallback=True,
+                temporal_start_step=t_start,
+                temporal_loop=True,
+            )
+            self.traffic_gen.set_intensity(intensity)
+            self.traffic_gen.set_workload_profile(profile)
+            self.traffic_gen.set_burst_mode(burst)
         else:
             self._sync_and_validate_step_duration()
             if self.training_mode:
@@ -746,6 +838,9 @@ class GreenNetworkEnv(gym.Env):
                 info["real_window_start"] = self.real_source.window_start
                 info["real_window_end"] = self.real_source.window_end
                 info["real_sampling_interval_s"] = self.real_source.expected_delta_min * 60
+        elif self.traffic_source == "hybrid_dc":
+            info["hybrid_split"] = self.traffic_gen.split
+            info["hybrid_profile"] = self.traffic_gen.workload_profile
         return obs, info
 
     # ------------------------------------------------------------------- step
@@ -814,7 +909,7 @@ class GreenNetworkEnv(gym.Env):
             real_info = self.real_source.get_active_info()
         else:
             demands = self.traffic_gen.generate_step_demands(active_flow_count=16)
-            real_info = {"traffic_source": "synthetic"}
+            real_info = {"traffic_source": self.traffic_source}
         if self.active_demands:
             self._prev_step_demands_total = float(sum(d.demand_mbps for d in self.active_demands))
         self.active_demands = demands
@@ -851,6 +946,15 @@ class GreenNetworkEnv(gym.Env):
 
         if self.traffic_source == "real":
             diurnal_slope = 0.0
+        elif self.traffic_source == "hybrid_dc":
+            # Strict causal backward slope (RL-05): never peek at future trace bucket t+1.
+            curr_diurnal = self.traffic_gen.get_diurnal_factor(self.current_step)
+            prev_diurnal = (
+                self.traffic_gen.get_diurnal_factor(self.current_step - 1)
+                if self.current_step > 1
+                else curr_diurnal
+            )
+            diurnal_slope = (curr_diurnal - prev_diurnal) / max(0.2, prev_diurnal)
         else:
             curr_diurnal = self.traffic_gen.get_diurnal_factor(self.current_step)
             next_diurnal = self.traffic_gen.get_diurnal_factor(self.current_step + 1)

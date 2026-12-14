@@ -1,6 +1,59 @@
 """
 Data loading and preprocessing module for GreenNet-RL.
-Legacy SNDlib Abilene loader has been purged (BLOCKER-4 closed).
+Provides empirical datacenter flow-size CDF loaders (DCTCP, VL2, FB_Hadoop),
+Alibaba-style cluster temporal envelopes, and config-driven leakage-free splits.
 """
 
-__all__: list[str] = []
+from src.data.dc_traffic_loader import (
+    ClusterTemporalTrace,
+    ClusterTraceError,
+    DCTrafficDataError,
+    EmpiricalCDFError,
+    EmpiricalFlowCDF,
+    SEED_RANGES,
+    SplitLeakageError,
+    TemporalTraceSplit,
+    build_alibaba_cluster_envelope,
+    derive_split_seed,
+    discover_cluster_traces,
+    discover_empirical_cdfs,
+    get_builtin_empirical_cdf,
+    get_seed_ranges,
+    get_split_defaults,
+    load_cluster_temporal_trace,
+    load_empirical_cdf,
+    load_genai_qps_trace,
+    load_lora_request_trace,
+    load_pai_job_trace,
+    resolve_empirical_cdf,
+    split_temporal_trace,
+    validate_seed_for_split,
+    validate_split_name,
+)
+
+__all__ = [
+    "ClusterTemporalTrace",
+    "ClusterTraceError",
+    "DCTrafficDataError",
+    "EmpiricalCDFError",
+    "EmpiricalFlowCDF",
+    "SEED_RANGES",
+    "SplitLeakageError",
+    "TemporalTraceSplit",
+    "build_alibaba_cluster_envelope",
+    "derive_split_seed",
+    "discover_cluster_traces",
+    "discover_empirical_cdfs",
+    "get_builtin_empirical_cdf",
+    "get_seed_ranges",
+    "get_split_defaults",
+    "load_cluster_temporal_trace",
+    "load_empirical_cdf",
+    "load_genai_qps_trace",
+    "load_lora_request_trace",
+    "load_pai_job_trace",
+    "resolve_empirical_cdf",
+    "split_temporal_trace",
+    "validate_seed_for_split",
+    "validate_split_name",
+]
