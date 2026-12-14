@@ -2,18 +2,18 @@
   "action_space_n": 8,
   "algo": "DQN",
   "bundle": {
-    "bundle_id": "4624b5f6b59d4235b90af68e843582ac",
+    "bundle_id": "dbb227e23d3841af8705755ad54d6619",
     "components": {
       "model": {
-        "bytes": 423121,
-        "sha256": "f675f0c1ee24a113d675f115dcdbdc92eb57d6967935c075323604eeda6fbe71"
+        "bytes": 421563,
+        "sha256": "4cbf1f1429c23cf33fe328b975fd4d3a81c8dc79331e0528d8d533ce8e4ac232"
       },
       "replay_buffer": {
-        "bytes": 9201875,
-        "sha256": "9018e403693c4e4b637fb9a3587f583a877e4e0a4c27c4626a4406c5409d178c"
+        "bytes": 4601854,
+        "sha256": "968c2e660dae2de8dc8a87f7e3a87aea21d862b1b312b7b6398c11ac95b47d9d"
       }
     },
-    "created_utc": "2026-12-06T11:47:05.209319+00:00",
+    "created_utc": "2026-12-14T10:00:13.492951+00:00",
     "schema_version": 1
   },
   "gamma": 0.98,
@@ -22,14 +22,14 @@
   "learning_rate": 0.0003,
   "norm_obs": false,
   "norm_reward": false,
-  "num_timesteps": 10000,
+  "num_timesteps": 5000,
   "observation_space_shape": [
     55
   ],
   "policy_origin": "pure_dqn",
   "promoted_from": {
-    "bundle_id": "334cc3177df542d78e9de3d17099f3a3",
-    "source": "dqn_step_10000.zip"
+    "bundle_id": "4593dd3693b642d494cbd807ee5cbd56",
+    "source": "dqn_hybrid_dc_fattree_k4.zip"
   },
   "reward_cfg": {
     "congestion": 1.0,

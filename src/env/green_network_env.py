@@ -14,13 +14,18 @@ from src.network.power_model import NetworkPowerModel, SwitchPowerProfile, joule
 from src.network.traffic import TrafficGenerator, FlowDemand, LocalityConfig
 from src.data.dc_traffic_loader import (
     EmpiricalFlowCDF,
-    SEED_RANGES,
     TemporalTraceSplit,
+    build_alibaba_cluster_envelope,
+    get_seed_ranges,
+    resolve_empirical_cdf,
+    split_temporal_trace,
     validate_seed_for_split,
     validate_split_name,
 )
+from src.env.routing_engine import FlowRoutingEngine, queue_delay_ms
+from src.env.reward_engine import GreenRewardEngine
+from src.config import get_config_section, load_config
 from src.metrics import (
-    ABILENE_REAL_STEP_DURATION_S,
     SYNTHETIC_DEFAULT_STEP_DURATION_S,
     energy_savings_percent as compute_energy_savings_percent,
     validate_duration_s,
@@ -30,12 +35,10 @@ from src.metrics import (
 
 # Training episodes draw traffic seeds from [0, TRAIN_SEED_LIMIT); evaluation scripts must use
 # seeds >= TRAIN_SEED_LIMIT so train/test traffic realizations never overlap.
-TRAIN_SEED_LIMIT = 50_000
+TRAIN_SEED_LIMIT: int = int(get_config_section("environment")["train_seed_limit"])
 
 DEFAULT_REWARD_CFG: Dict[str, float] = {
-    "energy": 1.0, "waste": 1.0, "delay": 1.0, "loss": 1.0,
-    "congestion": 1.0, "switching": 1.0, "wakeup": 1.0,
-    "override": 1.0,
+    str(k): float(v) for k, v in get_config_section("reward")["weights"].items()
 }
 
 
@@ -89,38 +92,68 @@ class GreenNetworkEnv(gym.Env):
 
     def __init__(
         self,
-        k: int = 4,
-        topology_type: str = "fattree_k4",
+        k: Optional[int] = None,
+        topology_type: Optional[str] = None,
         link_capacity_mbps: Optional[float] = None,
-        energy_weight: float = 2.5,
-        delay_weight: float = 1.0,
-        loss_weight: float = 5.0,
-        congestion_threshold: float = 0.85,
-        max_steps_per_episode: int = 150,
+        energy_weight: Optional[float] = None,
+        delay_weight: Optional[float] = None,
+        loss_weight: Optional[float] = None,
+        congestion_threshold: Optional[float] = None,
+        max_steps_per_episode: Optional[int] = None,
         training_mode: bool = False,
         step_duration_s: Optional[float] = None,
         sla_delay_ms: Optional[float] = None,
-        sla_loss_rate: float = 0.01,
+        sla_loss_rate: Optional[float] = None,
         reward_cfg: Optional[Dict[str, float]] = None,
         use_safety_filter: bool = False,
-        safe_util_limit: float = 0.85,
-        safety_headroom: float = 1.25,
-        reward_scale: float = 1.0,
+        safe_util_limit: Optional[float] = None,
+        safety_headroom: Optional[float] = None,
+        reward_scale: Optional[float] = None,
         traffic_source: str = "synthetic",
         real_traffic_loader: Optional[Any] = None,
         real_traffic_split: str = "train",
         real_traffic_loop: bool = False,
         green_mode: str = "switch_sleep",
-        min_dwell_steps: int = 3,
+        min_dwell_steps: Optional[int] = None,
         use_dynamic_headroom: bool = False,
-        override_penalty_weight: float = 0.0,
+        override_penalty_weight: Optional[float] = None,
+        traffic_split: Optional[str] = None,
         hybrid_temporal_split: Optional[TemporalTraceSplit] = None,
         hybrid_empirical_cdf: Optional[EmpiricalFlowCDF] = None,
+        hybrid_cdf_name: Optional[str] = None,
         hybrid_locality_config: Optional[LocalityConfig] = None,
         hybrid_profile: str = "hybrid_dc",
         hybrid_empirical_root: Optional[str] = None,
     ):
         super().__init__()
+
+        cfg = load_config()
+        env_cfg = cfg["environment"]
+        rew_cfg = cfg["reward"]
+        saf_cfg = cfg["safety"]
+
+        k = int(env_cfg["default_k"]) if k is None else int(k)
+        topology_type = str(env_cfg["default_topology"]) if topology_type is None else str(topology_type)
+        energy_weight = float(rew_cfg["energy_weight"]) if energy_weight is None else float(energy_weight)
+        delay_weight = float(rew_cfg["delay_weight"]) if delay_weight is None else float(delay_weight)
+        loss_weight = float(rew_cfg["loss_weight"]) if loss_weight is None else float(loss_weight)
+        override_penalty_weight = (
+            float(rew_cfg["override_penalty_weight"])
+            if override_penalty_weight is None
+            else float(override_penalty_weight)
+        )
+        reward_scale = float(rew_cfg["reward_scale"]) if reward_scale is None else float(reward_scale)
+        congestion_threshold = (
+            float(env_cfg["congestion_threshold"])
+            if congestion_threshold is None
+            else float(congestion_threshold)
+        )
+        if max_steps_per_episode is None:
+            max_steps_per_episode = int(env_cfg["max_steps_per_episode"])
+        sla_loss_rate = float(env_cfg["sla_loss_rate"]) if sla_loss_rate is None else float(sla_loss_rate)
+        safe_util_limit = float(saf_cfg["safe_util_limit"]) if safe_util_limit is None else float(safe_util_limit)
+        safety_headroom = float(saf_cfg["safety_headroom"]) if safety_headroom is None else float(safety_headroom)
+        min_dwell_steps = int(env_cfg["min_dwell_steps"]) if min_dwell_steps is None else int(min_dwell_steps)
 
         self.reward_scale = float(reward_scale)  # uniform scaling of the step reward (value-function conditioning)
         if not np.isfinite(self.reward_scale) or self.reward_scale <= 0.0:
@@ -179,13 +212,24 @@ class GreenNetworkEnv(gym.Env):
                 f"Unsupported traffic_source '{traffic_source}'. Expected 'synthetic', 'real', or 'hybrid_dc'."
             )
         self.real_traffic_loader = real_traffic_loader
-        self.real_traffic_split = str(real_traffic_split).lower()
+        effective_split = traffic_split if traffic_split is not None else real_traffic_split
+        self.real_traffic_split = str(effective_split).lower()
+        self.traffic_split = self.real_traffic_split
         self.real_traffic_loop = bool(real_traffic_loop)
         self.hybrid_temporal_split = hybrid_temporal_split
-        self.hybrid_empirical_cdf = hybrid_empirical_cdf
+        self.hybrid_empirical_cdf = (
+            hybrid_empirical_cdf
+            if hybrid_empirical_cdf is not None
+            else (
+                resolve_empirical_cdf(hybrid_cdf_name, root_dir=hybrid_empirical_root, allow_fallback=True)
+                if hybrid_cdf_name is not None
+                else None
+            )
+        )
         self.hybrid_locality_config = hybrid_locality_config
         self.hybrid_profile = str(hybrid_profile)
         self.hybrid_empirical_root = hybrid_empirical_root
+        self._builtin_hybrid_splits: Optional[Dict[str, TemporalTraceSplit]] = None
         self.real_source: Optional[Any] = None
         if self.traffic_source == "real" or self.real_traffic_loader is not None:
             self._init_real_traffic_source()
@@ -222,7 +266,7 @@ class GreenNetworkEnv(gym.Env):
         }
         if sla_delay_ms is None:
             if is_fat_tree:
-                sla_delay_ms = 3.5
+                sla_delay_ms = float(env_cfg["sla_delay_ms_fattree"])
             else:  # WAN: 1.5x mean shortest-path propagation + 2 ms queueing budget
                 hs = self.topology.hosts
                 lens = []
@@ -233,24 +277,42 @@ class GreenNetworkEnv(gym.Env):
                 sla_delay_ms = 1.5 * float(np.mean(lens)) + 2.0
         self.sla_delay_ms = float(sla_delay_ms)
 
+        # Modular routing and reward engines (CC-01 / CC-06)
+        self.routing_engine = FlowRoutingEngine(
+            links=self.links,
+            edge_lookup=self._edge_lookup,
+            prop_delay_ms=self._prop_delay_ms,
+            link_capacity_mbps=self.link_capacity_mbps,
+            congestion_threshold=self.congestion_threshold,
+            paths_resolver=self._paths_for,
+        )
+        self.reward_engine = GreenRewardEngine(
+            reward_cfg=self.reward_cfg,
+            reward_scale=self.reward_scale,
+            energy_weight=self.energy_weight,
+            delay_weight=self.delay_weight,
+            loss_weight=self.loss_weight,
+            sla_delay_ms=self.sla_delay_ms,
+            min_dwell_steps=self.min_dwell_steps,
+            override_penalty_weight=self.override_penalty_weight,
+        )
+
         # Build topology-aware graduated core action sets (or link-level sleep sets for WAN)
         num_cores = len(self.core_switches)
         self.is_link_level = (self.green_mode == "link_level")
         self.sleeping_links: List[List[Tuple[str, str]]] = [[] for _ in range(8)]
 
-        if self.is_link_level and "abilene" in self.topology_type.lower():
-            # Dedicated Abilene Link/Port Energy Optimization
-            # All 12 router chassis stay ON for 100% host reachability.
-            # Actions 0..7 select strategic redundant link sleep combinations & EEE/LPI.
+        if self.is_link_level and "nsfnet" in self.topology_type.lower():
+            # Dedicated NSFNET Link/Port Energy Optimization (all 14 routers remain ON for 100% reachability)
             self.sleeping_links = [
-                [self._canon(('SNVAng', 'STTLng')), self._canon(('NYCMng', 'WASHng')), self._canon(('CHINng', 'IPLSng'))], # Act 0: 3 links sleep + EEE
-                [self._canon(('DNVRng', 'SNVAng')), self._canon(('ATLAng', 'CHINng'))],                                     # Act 1: 2 links sleep
-                [self._canon(('SNVAng', 'STTLng')), self._canon(('NYCMng', 'WASHng'))],                                     # Act 2: 2 links sleep
-                [self._canon(('NYCMng', 'WASHng'))],                                                                         # Act 3: 1 link sleep
-                [self._canon(('DNVRng', 'STTLng'))],                                                                         # Act 4: 1 link sleep
-                [self._canon(('SNVAng', 'STTLng'))],                                                                         # Act 5: 1 link sleep
-                [],                                                                                                           # Act 6: 0 links sleep (pure adaptive EEE/LPI)
-                [],                                                                                                           # Act 7: 0 links sleep (All active / OSPF)
+                [self._canon(('sea', 'sfo')), self._canon(('pit', 'ith')), self._canon(('atl', 'prn'))],  # Act 0: 3 links sleep
+                [self._canon(('sea', 'sfo')), self._canon(('pit', 'ith'))],                               # Act 1: 2 links sleep
+                [self._canon(('pit', 'ith')), self._canon(('atl', 'prn'))],                               # Act 2: 2 links sleep
+                [self._canon(('atl', 'prn'))],                                                            # Act 3: 1 link sleep
+                [self._canon(('pit', 'ith'))],                                                            # Act 4: 1 link sleep
+                [self._canon(('sea', 'sfo'))],                                                            # Act 5: 1 link sleep
+                [],                                                                                       # Act 6: 0 links sleep (EEE/LPI)
+                [],                                                                                       # Act 7: 0 links sleep (OSPF)
             ]
             self.core_actions = [list(self.core_switches) for _ in range(8)]
         elif num_cores == 4:
@@ -401,11 +463,7 @@ class GreenNetworkEnv(gym.Env):
     @staticmethod
     def _queue_delay_ms(util: float) -> float:
         """Bounded queueing delay (finite switch buffer, max 15 ms)."""
-        if util < 0.80:
-            q = (util / (1.0 - util + 1e-3)) * 0.2
-        else:
-            q = 1.0 + (util - 0.80) * 8.0
-        return min(15.0, max(0.0, q))
+        return queue_delay_ms(util)
 
     def _route_demands(
         self,
@@ -414,80 +472,10 @@ class GreenNetworkEnv(gym.Env):
         failed: FrozenSet[Tuple[str, str]],
         scale: float = 1.0,
     ) -> Dict[str, Any]:
-        """
-        Pure routing/QoS evaluation (no env state mutation).
-        Returns link loads/utils, traffic-weighted end-to-end delay, loss, per-flow samples.
-        """
-        paths = self._paths_for(action, failed)
-        loads = {l: 0.0 for l in self.links}
-        routed: List[Tuple[FlowDemand, List[Tuple[str, str]], float]] = []  # (demand, edge path, mbps)
-        dropped_unroutable = 0.0
-        total_demand = 0.0
-
-        for d in demands:
-            mbps = d.demand_mbps * scale
-            total_demand += mbps
-            candidates = paths.get((d.src, d.dst), [])
-            if not candidates:
-                dropped_unroutable += mbps
-                continue
-            # Deterministic ECMP hash (stable across processes, unlike hash(str))
-            h = sum(ord(c) * (i + 1) for i, c in enumerate(d.flow_id))
-            path = candidates[h % len(candidates)]
-            edges = [self._edge_lookup[(path[i], path[i + 1])] for i in range(len(path) - 1)]
-            for e in edges:
-                loads[e] += mbps
-            routed.append((d, edges, mbps))
-
-        cap = self.link_capacity_mbps
-        utils = {l: loads[l] / cap for l in self.links}
-        fwd = {l: (min(1.0, cap / loads[l]) if loads[l] > 0 else 1.0) for l in self.links}
-        hop_delay = {l: self._prop_delay_ms[l] + self._queue_delay_ms(utils[l]) for l in self.links}
-
-        delays, weights, flow_nodes = [], [], []
-        lost = dropped_unroutable
-        for d, edges, mbps in routed:
-            frac = 1.0
-            delay = 0.0
-            nodes_on_path: set = set()
-            for e in edges:
-                frac = min(frac, fwd[e])  # the path bottleneck limits delivery
-                delay += hop_delay[e]
-                nodes_on_path.add(e[0])
-                nodes_on_path.add(e[1])
-            lost += mbps * (1.0 - frac)
-            delays.append(delay)
-            weights.append(mbps * frac)
-            flow_nodes.append(frozenset(nodes_on_path))
-
-        delays_a = np.array(delays, dtype=float)
-        weights_a = np.array(weights, dtype=float)
-        if weights_a.sum() > 0:
-            avg_delay = float(np.average(delays_a, weights=weights_a))
-        elif delays_a.size:
-            avg_delay = float(delays_a.mean())
-        else:
-            avg_delay = 0.0
-
-        max_util = max(utils.values()) if utils else 0.0
-        bottleneck = max(utils, key=utils.get) if utils else None
-        return {
-            "loads": loads,
-            "utils": utils,
-            "avg_delay_ms": avg_delay,
-            "p95_delay_ms": weighted_percentile(delays_a, weights_a, 95),
-            "p99_delay_ms": weighted_percentile(delays_a, weights_a, 99),
-            "delay_samples": delays_a,
-            "delay_weights": weights_a,
-            "flow_nodes": flow_nodes,
-            "loss_rate": float(min(1.0, lost / total_demand)) if total_demand > 0 else 0.0,
-            "lost_mbps": float(lost),
-            "delivered_mbps": float(max(0.0, total_demand - lost)),
-            "total_demand_mbps": float(total_demand),
-            "max_utilization": float(max_util),
-            "bottleneck_link": bottleneck,
-            "congested_links": int(sum(1 for u in utils.values() if u > self.congestion_threshold)),
-        }
+        """Pure routing/QoS evaluation delegated to ``FlowRoutingEngine`` (CC-01)."""
+        self.routing_engine.link_capacity_mbps = float(self.link_capacity_mbps)
+        self.routing_engine.congestion_threshold = float(self.congestion_threshold)
+        return self.routing_engine.route_demands(demands, action, failed, scale=scale)
 
     # -------------------------------------------------------- safe-action API
     def _compute_dynamic_headroom(self) -> float:
@@ -518,19 +506,32 @@ class GreenNetworkEnv(gym.Env):
             h = self._compute_dynamic_headroom()
         else:
             h = self.safety_headroom
-        failed = self._failed_links_at(self.current_step)
+        # Use only the last observed link failures (_failed_now) at decision time (strictly causal; no future failure leakage).
+        failed = frozenset(getattr(self, "_failed_now", frozenset()))
         return [self._route_demands(self.active_demands, a, failed, scale=h) for a in range(len(self.core_actions))]
 
-    def action_mask(self) -> np.ndarray:
-        """
-        Boolean mask of SLA-safe actions (True = allowed), predicted on the last telemetry
-        (observed demands scaled by `safety_headroom`). Safe means: no unroutable/lost traffic,
-        max link utilization <= safe_util_limit and delay within SLA.
-        With no telemetry yet or no safe action, only the full-capacity action(s) are allowed.
-        """
+    def _explain_override_reason(self, requested_action: int, mask: np.ndarray, outcomes: List[Optional[Dict[str, Any]]]) -> str:
+        """Return a deterministic reason why `requested_action` was overridden by the safety filter."""
+        if not self.active_demands:
+            return "no_telemetry_fallback"
+        o = outcomes[requested_action] if 0 <= requested_action < len(outcomes) else None
+        if o is None:
+            return "no_telemetry_fallback"
+        reasons: List[str] = []
+        if o["lost_mbps"] > 1e-9:
+            reasons.append("predicted_loss")
+        if o["max_utilization"] > self.safe_util_limit:
+            reasons.append("utilization_exceeded")
+        if o["avg_delay_ms"] > self.sla_delay_ms:
+            reasons.append("sla_delay_exceeded")
+        return "+".join(reasons) if reasons else "safety_mask_rejected"
+
+    def evaluate_safety_decision(self, action: int) -> Tuple[int, bool, Optional[str], List[bool]]:
+        """Evaluate causal safety mask at decision time; returns (applied_action, overridden, reason, mask)."""
+        action = int(action)
+        outcomes = self.predict_action_outcomes()
         n = len(self.core_actions)
         mask = np.zeros(n, dtype=bool)
-        outcomes = self.predict_action_outcomes()
         for a, o in enumerate(outcomes):
             if o is None:
                 continue
@@ -548,40 +549,50 @@ class GreenNetworkEnv(gym.Env):
                 for a in range(n):
                     if len(self.core_actions[a]) == full_n:
                         mask[a] = True
-        return mask
 
-    def safe_action(self, action: int) -> Tuple[int, bool]:
-        """Returns (safe_action, overridden). Unsafe requests become the lowest-power allowed action
-        with at least as many active cores/links as requested (else the lowest-power allowed action)."""
-        action = int(action)
-        mask = self.action_mask()
+        mask_list = [bool(x) for x in mask]
         if mask[action]:
-            return action, False
+            return action, False, None, mask_list
 
+        reason = self._explain_override_reason(action, mask, outcomes)
         if getattr(self, "is_link_level", False):
             allowed = [a for a in range(len(mask)) if mask[a]]
             higher = [a for a in allowed if a >= action]
             pool = higher if higher else allowed
             best = min(pool) if pool else self.full_action
-            return int(best), True
+            return int(best), True, reason, mask_list
 
         requested_cores = len(self.core_actions[action])
         max_cores = len(self.core_actions[self.full_action])
-
-        # If requested action is already at full capacity, never downgrade it
         if requested_cores >= max_cores:
-            return self.full_action, False
+            return self.full_action, False, None, mask_list
 
         allowed = [a for a in range(len(mask)) if mask[a]]
         if not allowed:
-            return self.full_action, True
+            return self.full_action, True, reason, mask_list
 
         bigger = [a for a in allowed if len(self.core_actions[a]) >= requested_cores]
         if bigger:
             best = min(bigger, key=lambda a: (len(self.core_actions[a]), a))
         else:
             best = max(allowed, key=lambda a: (len(self.core_actions[a]), a))
-        return int(best), True
+        return int(best), True, reason, mask_list
+
+    def action_mask(self) -> np.ndarray:
+        """
+        Boolean mask of SLA-safe actions (True = allowed), predicted on the last telemetry
+        (observed demands scaled by `safety_headroom`). Safe means: no unroutable/lost traffic,
+        max link utilization <= safe_util_limit and delay within SLA.
+        With no telemetry yet or no safe action, only the full-capacity action(s) are allowed.
+        """
+        _, _, _, mask_list = self.evaluate_safety_decision(self.full_action)
+        return np.array(mask_list, dtype=bool)
+
+    def safe_action(self, action: int) -> Tuple[int, bool]:
+        """Returns (safe_action, overridden). Unsafe requests become the lowest-power allowed action
+        with at least as many active cores/links as requested (else the lowest-power allowed action)."""
+        applied, overridden, _, _ = self.evaluate_safety_decision(action)
+        return applied, overridden
 
     def _sync_and_validate_step_duration(self) -> None:
         """Align and validate ``step_duration_s`` against active traffic sampling metadata."""
@@ -599,20 +610,13 @@ class GreenNetworkEnv(gym.Env):
             self.step_duration_s = SYNTHETIC_DEFAULT_STEP_DURATION_S
 
     def _init_real_traffic_source(self, split: Optional[str] = None, start_step: int = 0):
-        """Initializes or rebinds RealTrafficSource for Abilene data with strict continuity."""
+        """Legacy SNDlib Abilene real traffic loader has been purged (BLOCKER-4 closed)."""
         if self.real_traffic_loader is None:
-            from src.data.abilene_loader import AbileneDataLoader
-            self.real_traffic_loader = AbileneDataLoader()
-        from src.data.abilene_loader import RealTrafficSource
-        target_split = split or self.real_traffic_split
-        self.real_source = RealTrafficSource(
-            loader=self.real_traffic_loader,
-            split=target_split,
-            topology_type=self.topology_type,
-            start_step=start_step,
-            loop=self.real_traffic_loop,
-            strict_continuity=True,
-        )
+            raise ValueError(
+                "Legacy SNDlib Abilene 'real' traffic loader has been purged (BLOCKER-4 closed). "
+                "Provide a custom real_traffic_loader or use traffic_source='synthetic'."
+            )
+        self.real_source = self.real_traffic_loader
 
     def _select_real_episode_start(self, options: Dict[str, Any]) -> int:
         """Selects and validates a real-traffic episode starting index within the active split.
@@ -698,6 +702,7 @@ class GreenNetworkEnv(gym.Env):
             self.traffic_source = requested_source
         if "split" in options:
             self.real_traffic_split = str(options["split"]).lower()
+            self.traffic_split = self.real_traffic_split
 
         if self.traffic_source == "real":
             # Strictly use real traffic data with validated split boundaries and continuity
@@ -708,22 +713,28 @@ class GreenNetworkEnv(gym.Env):
             self.real_source.reset(start_step=start_step, window_length=self.max_steps_per_episode)
         elif self.traffic_source == "hybrid_dc":
             self._sync_and_validate_step_duration()
-            active_split = (
+            active_split_name = (
                 self.hybrid_temporal_split.split_name
                 if self.hybrid_temporal_split is not None and "split" not in options
                 else validate_split_name(self.real_traffic_split)
             )
-            lo_seed, hi_seed = SEED_RANGES[active_split]
+            active_temporal_split = self.hybrid_temporal_split
+            if active_temporal_split is None or active_temporal_split.split_name != active_split_name:
+                if self._builtin_hybrid_splits is None:
+                    self._builtin_hybrid_splits = split_temporal_trace(build_alibaba_cluster_envelope())
+                active_temporal_split = self._builtin_hybrid_splits[active_split_name]
+
+            lo_seed, hi_seed = get_seed_ranges()[active_split_name]
             if seed is not None:
-                traffic_seed = validate_seed_for_split(int(seed), active_split)
+                traffic_seed = validate_seed_for_split(int(seed), active_split_name)
                 self._eval_seed = traffic_seed
             else:
                 traffic_seed = int(self.np_random.integers(lo_seed, hi_seed))
 
             if "step" in options:
                 t_start = int(options["step"])
-            elif self.training_mode and self.hybrid_temporal_split is not None:
-                max_start = max(1, self.hybrid_temporal_split.length - self.max_steps_per_episode + 1)
+            elif self.training_mode:
+                max_start = max(1, active_temporal_split.length - self.max_steps_per_episode + 1)
                 t_start = int(self.np_random.integers(0, max_start))
             else:
                 t_start = 0
@@ -741,12 +752,12 @@ class GreenNetworkEnv(gym.Env):
                 hosts=self.topology.hosts,
                 seed=traffic_seed,
                 empirical_cdf=self.hybrid_empirical_cdf,
-                temporal_split=self.hybrid_temporal_split,
+                temporal_split=active_temporal_split,
                 locality_config=self.hybrid_locality_config,
-                split=active_split,
+                split=active_split_name,
                 enforce_split_seed=True,
                 empirical_data_root=self.hybrid_empirical_root,
-                allow_cdf_fallback=(self.hybrid_empirical_root is None),
+                allow_cdf_fallback=True,
                 temporal_start_step=t_start,
                 temporal_loop=True,
             )
@@ -838,11 +849,15 @@ class GreenNetworkEnv(gym.Env):
         action: int,
         external_demands: Optional[Sequence[FlowDemand]] = None,
     ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
-        self.current_step += 1
+        # Evaluate causal safety decision at decision time (before incrementing current_step)
         requested_action = int(action)
         overridden = False
+        override_reason: Optional[str] = None
         if self.use_safety_filter:
-            action, overridden = self.safe_action(requested_action)
+            action, overridden, override_reason, feasibility_mask = self.evaluate_safety_decision(requested_action)
+        else:
+            feasibility_mask = [bool(x) for x in self.action_mask()]
+        self.current_step += 1
         self.current_action = int(action)
 
         # 1. Apply Action: Configure Switch and Link States
@@ -931,6 +946,15 @@ class GreenNetworkEnv(gym.Env):
 
         if self.traffic_source == "real":
             diurnal_slope = 0.0
+        elif self.traffic_source == "hybrid_dc":
+            # Strict causal backward slope (RL-05): never peek at future trace bucket t+1.
+            curr_diurnal = self.traffic_gen.get_diurnal_factor(self.current_step)
+            prev_diurnal = (
+                self.traffic_gen.get_diurnal_factor(self.current_step - 1)
+                if self.current_step > 1
+                else curr_diurnal
+            )
+            diurnal_slope = (curr_diurnal - prev_diurnal) / max(0.2, prev_diurnal)
         else:
             curr_diurnal = self.traffic_gen.get_diurnal_factor(self.current_step)
             next_diurnal = self.traffic_gen.get_diurnal_factor(self.current_step + 1)
@@ -1037,107 +1061,42 @@ class GreenNetworkEnv(gym.Env):
         self._prev_switch_states = dict(self.switch_states)
         self._prev_link_states = dict(link_states)
 
-        # 6. Multi-Objective Reward (Energy + Carbon + Proactive Wake-up vs Late Wake-up)
-        cfg = self.reward_cfg
-        if getattr(self, "is_link_level", False):
-            # Link-level energy reward: saving proportional to sleeping ports
-            total_backbone_links = max(1.0, float(len(self.sleeping_links[0]) if self.sleeping_links[0] else len(self.links)))
-            link_saving_ratio = len(sleep_now) / total_backbone_links
-            energy_reward = link_saving_ratio * 16.0 * (self.energy_weight / 2.5) * cfg["energy"]
-            waste_penalty = 0.0
-        else:
-            active_core_count = len(self.core_actions[self.current_action])
-            total_core_count = float(len(self.core_switches))
-            core_saving_ratio = (total_core_count - active_core_count) / max(1.0, total_core_count)
-            energy_reward = core_saving_ratio * 16.0 * (self.energy_weight / 2.5) * cfg["energy"]
-
-            # Over-provisioning / Waste Penalty (Uses predicted next demand so proactive pre-warming isn't penalized as waste!)
-            effective_demand_for_waste = max(total_demand_mbps, self.predicted_next_demand_mbps)
-            if int(total_core_count) == 9:
-                # Causally aligned proactive demand (observed at decision time + current trend)
-                obs_demand = self._prev_step_demands_total if (self._prev_step_demands_total is not None and self._prev_step_demands_total > 0) else total_demand_mbps
-                decision_demand = 0.70 * obs_demand + 0.30 * effective_demand_for_waste
-                if decision_demand < 130.0:
-                    estimated_safe_cores = 1
-                elif decision_demand < 280.0:
-                    estimated_safe_cores = 2
-                elif decision_demand < 460.0:
-                    estimated_safe_cores = 3
-                elif decision_demand < 850.0:
-                    estimated_safe_cores = 4
-                elif decision_demand < 1500.0:
-                    estimated_safe_cores = 6
-                elif decision_demand < 2300.0:
-                    estimated_safe_cores = 7
-                elif decision_demand < 3100.0:
-                    estimated_safe_cores = 8
-                else:
-                    estimated_safe_cores = 9
-
-                # Fat-Tree k=6 (9 cores): waste_penalty encodes symmetric deviation from the
-                # causally estimated safe core band — over-provisioning uses cfg["waste"] (3.5/core),
-                # while under-provisioning uses cfg["congestion"] (4.5/core) as a proactive capacity-
-                # deficit term distinct from reactive link-level congestion_penalty below.
-                waste_penalty = 0.0
-                if active_core_count > estimated_safe_cores:
-                    waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
-                elif active_core_count < estimated_safe_cores:
-                    # Exceeds marginal energy_reward (1.78/core) so global optimum is strictly at estimated_safe_cores
-                    waste_penalty = (estimated_safe_cores - active_core_count) * 4.5 * cfg["congestion"]
-            else:
-                estimated_safe_cores = max(1, int(np.ceil(effective_demand_for_waste / 1100.0)))
-                # Gate excess-core waste penalty on core-incident backbone link utilization
-                # so unrelated intra-edge/access congestion cannot erase excess-core penalties.
-                core_set = set(self.core_switches)
-                backbone_utils = [
-                    u for (u_node, v_node), u in self.link_utilizations.items()
-                    if u_node in core_set or v_node in core_set
-                ]
-                backbone_max_util = max(backbone_utils) if backbone_utils else max_utilization
-                waste_penalty = 0.0
-                if active_core_count > estimated_safe_cores and backbone_max_util < 0.70:
-                    waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
-
-        # Delay Penalty with SLA threshold (end-to-end, traffic-weighted, includes wake-up sync delay)
-        delay_penalty = (avg_delay_ms / 2.5) * self.delay_weight * cfg["delay"]
-        if avg_delay_ms > self.sla_delay_ms:
-            delay_penalty += (avg_delay_ms - self.sla_delay_ms) * 6.0 * cfg["delay"]
-
-        loss_penalty = (packet_loss_rate * 50.0) * self.loss_weight * cfg["loss"]
-        congestion_penalty = (congested_links_count * 1.5 * cfg["congestion"]) if congested_links_count > 0 else 0.0
-
-        # Route Flapping / Switching Penalty (Hysteresis) + dwell time enforcement + wake-up cost
+        # 6. Multi-Objective Reward delegated to ``GreenRewardEngine`` (CC-01)
         action_changed = self.prev_action is not None and self.current_action != self.prev_action
-        switching_penalty = 0.2 * cfg["switching"] if action_changed else 0.0
-
-        flapping_penalty = 0.0
+        steps_before_change = self.steps_in_action
         if action_changed:
-            if self.steps_in_action < self.min_dwell_steps and not overridden:
-                flapping_penalty = float(self.min_dwell_steps - self.steps_in_action) * 1.5 * cfg.get("switching", 1.0)
             self.steps_in_action = 0
             self.episode_action_changes += 1
         else:
             self.steps_in_action += 1
 
-        # Wake-up cost: discounted by 40% if triggered proactively on rising trend BEFORE congestion;
-        # penalized higher if triggered reactively AFTER congestion/loss already occurred.
-        wakeup_mult = 0.5
-        if trans["switch_wakeups"] > 0:
-            if self.last_traffic_growth_rate > 0.08 and max_utilization < 0.75 and packet_loss_rate <= 1e-5:
-                wakeup_mult = 0.30  # Proactive early wake-up discount
-            elif max_utilization >= 0.85 or packet_loss_rate > 0.005:
-                wakeup_mult = 0.75  # Reactive late wake-up surcharge
-        wakeup_penalty = wakeup_mult * trans["switch_wakeups"] * cfg["wakeup"]
-        port_wakeup_penalty = 0.05 * trans.get("port_wakeups", 0) * cfg["wakeup"]
+        self.reward_engine.reward_cfg = dict(self.reward_cfg)
+        self.reward_engine.reward_scale = float(self.reward_scale)
+        self.reward_engine.override_penalty_weight = float(self.override_penalty_weight)
+        total_backbone_links = max(1.0, float(len(self.sleeping_links[0]) if self.sleeping_links[0] else len(self.links)))
+        reward, reward_components = self.reward_engine.compute(
+            is_link_level=bool(getattr(self, "is_link_level", False)),
+            sleeping_links_now_count=len(sleep_now),
+            total_backbone_links=total_backbone_links,
+            active_core_count=len(self.core_actions[self.current_action]),
+            total_core_count=float(len(self.core_switches)),
+            core_switches=self.core_switches,
+            link_utilizations=self.link_utilizations,
+            total_demand_mbps=total_demand_mbps,
+            predicted_next_demand_mbps=self.predicted_next_demand_mbps,
+            prev_step_demands_total=self._prev_step_demands_total,
+            avg_delay_ms=avg_delay_ms,
+            packet_loss_rate=packet_loss_rate,
+            max_utilization=max_utilization,
+            congested_links_count=congested_links_count,
+            action_changed=action_changed,
+            steps_in_action=steps_before_change,
+            overridden=overridden,
+            switch_wakeups=int(trans["switch_wakeups"]),
+            port_wakeups=int(trans.get("port_wakeups", 0)),
+            traffic_growth_rate=self.last_traffic_growth_rate,
+        )
         self.prev_action = self.current_action
-
-        override_penalty = 0.0
-        if overridden and self.override_penalty_weight > 0.0:
-            override_penalty = self.override_penalty_weight * cfg.get("override", 1.0)
-
-        reward = float(energy_reward - waste_penalty - delay_penalty - loss_penalty
-                       - congestion_penalty - switching_penalty - flapping_penalty
-                       - wakeup_penalty - port_wakeup_penalty - override_penalty) * self.reward_scale
 
         # 7. Check Episode Termination
         terminated = False
@@ -1213,19 +1172,9 @@ class GreenNetworkEnv(gym.Env):
             "failed_links": sorted(f"{u}->{v}" for (u, v) in failed),
             "requested_action": requested_action,
             "action_overridden": bool(overridden),
-            "reward_components": {
-                "energy_reward": float(energy_reward),
-                "waste_penalty": float(waste_penalty),
-                "delay_penalty": float(delay_penalty),
-                "loss_penalty": float(loss_penalty),
-                "congestion_penalty": float(congestion_penalty),
-                "switching_penalty": float(switching_penalty),
-                "flapping_penalty": float(flapping_penalty),
-                "wakeup_penalty": float(wakeup_penalty),
-                "port_wakeup_penalty": float(port_wakeup_penalty),
-                "override_penalty": float(override_penalty),
-                "net_reward": float(reward),
-            },
+            "override_reason": override_reason,
+            "feasibility_mask": feasibility_mask,
+            "reward_components": reward_components,
         })
         if self.traffic_source == "real":
             info.update({

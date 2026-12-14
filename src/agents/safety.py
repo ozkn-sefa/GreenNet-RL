@@ -3,8 +3,10 @@ Safe action filter wrapper: makes any agent (PPO, heuristics) SLA-safe at infere
 without touching the underlying policy or its training.
 """
 
-from typing import Any
+from typing import Any, Optional
 import numpy as np
+
+from src.config import get_config_section
 
 
 class SafeAgent:
@@ -42,13 +44,20 @@ class TelemetrySafetyFilter:
     (GreenNetworkEnv.action_mask) is more precise because it re-routes the observed demand matrix.
     """
 
-    def __init__(self, env: Any, safe_util_limit: float = 0.85, headroom: float = 1.25, balance_factor: float = 1.3):
+    def __init__(
+        self,
+        env: Any,
+        safe_util_limit: Optional[float] = None,
+        headroom: Optional[float] = None,
+        balance_factor: Optional[float] = None,
+    ):
+        saf_cfg = get_config_section("safety")
         self.core_switches = list(env.core_switches)
         self.core_actions = [list(a) for a in env.core_actions]
         self.links = list(env.links)
-        self.safe_util_limit = safe_util_limit
-        self.headroom = headroom
-        self.balance_factor = balance_factor
+        self.safe_util_limit = float(saf_cfg["safe_util_limit"]) if safe_util_limit is None else float(safe_util_limit)
+        self.headroom = float(saf_cfg["safety_headroom"]) if headroom is None else float(headroom)
+        self.balance_factor = float(saf_cfg["balance_factor"]) if balance_factor is None else float(balance_factor)
         core_set = set(self.core_switches)
         self._core_link_idx = [i for i, (u, v) in enumerate(self.links) if u in core_set or v in core_set]
         self._links_of_core = {c: sum(1 for (u, v) in self.links if c in (u, v)) for c in self.core_switches}

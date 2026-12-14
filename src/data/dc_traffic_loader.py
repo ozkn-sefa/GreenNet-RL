@@ -1,16 +1,17 @@
 """
-Hybrid Datacenter Traffic Data Loader & Leakage-Free Split Manager.
+Hybrid Datacenter Empirical Traffic Loader & Leakage-Free Split Manager.
 
-Provides safe, bounded, schema-validated ingestion for:
-  1. Empirical flow-size CDF distributions from ``empirical-traffic-gen-master``
-     (``DCTCP_CDF`` Web Search, ``VL2_CDF`` Data Mining, ``FB_CDF`` Facebook/Hadoop).
-  2. Real production cluster temporal load, burst, and tenant/container affinity traces
-     from ``clusterdata-master`` (Alibaba PAI GPU 100K job trace, GenAI QPS trace,
-     and LoRA request arrival trace).
-  3. Leakage-free chronological Train / Validation / Test splitting with embargo gaps
-     and mutually exclusive seed ranges.
-
-All local dataset directories are treated strictly read-only.
+Provides self-contained, zero-external-download support for:
+  1. Published heavy-tailed datacenter flow-size CDFs:
+     - ``DCTCP`` (Web Search, 0..30 MB)
+     - ``VL2`` (Data Mining, 0..1 GB)
+     - ``FB_Hadoop`` / ``FB_CDF`` (Facebook Hadoop/Cache, 0..1 MB)
+     Also supports strict parsing from local ``empirical-traffic-gen`` CDF files.
+  2. Realistic diurnal/burst Alibaba-style cluster-trace load envelopes (built-in
+     deterministic generator with zero external downloads) plus optional bounded
+     streaming readers for local ``clusterdata`` CSV / ``.tar.gz`` traces.
+  3. Leakage-free chronological Train / Validation / Test splitting with embargo
+     gaps and mutually exclusive seed ranges loaded dynamically from ``config.json``.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from src.config import get_config_section
+
 
 # --------------------------------------------------------------------------- #
 # Exceptions
@@ -37,7 +40,7 @@ class DCTrafficDataError(Exception):
 
 
 class EmpiricalCDFError(DCTrafficDataError):
-    """Raised when an empirical flow-size CDF file is malformed or invalid."""
+    """Raised when an empirical flow-size CDF file or array is malformed or invalid."""
 
 
 class ClusterTraceError(DCTrafficDataError):
@@ -49,16 +52,35 @@ class SplitLeakageError(DCTrafficDataError):
 
 
 # --------------------------------------------------------------------------- #
-# Leakage-Free Seed Ranges (aligned with GreenNetworkEnv.TRAIN_SEED_LIMIT)
+# Config-Driven Leakage-Free Seed Ranges & Split Defaults
 # --------------------------------------------------------------------------- #
 
 VALID_SPLITS: Tuple[str, ...] = ("train", "val", "test")
 
-SEED_RANGES: Dict[str, Tuple[int, int]] = {
-    "train": (0, 50_000),
-    "val": (60_000, 70_000),
-    "test": (70_000, 80_000),
-}
+
+def get_split_defaults() -> Dict[str, Any]:
+    """Loads split ratios, embargo steps, and exclusive seed ranges from ``config.json``."""
+    cfg = get_config_section("splits")
+    raw_ranges = cfg["seed_ranges"]
+    seed_ranges: Dict[str, Tuple[int, int]] = {
+        str(k).lower(): (int(v[0]), int(v[1]))
+        for k, v in raw_ranges.items()
+    }
+    return {
+        "train_ratio": float(cfg["train_ratio"]),
+        "val_ratio": float(cfg["val_ratio"]),
+        "embargo_steps": int(cfg["embargo_steps"]),
+        "seed_ranges": seed_ranges,
+    }
+
+
+def get_seed_ranges() -> Dict[str, Tuple[int, int]]:
+    """Returns exclusive ``(low, high)`` seed ranges for ``train``, ``val``, and ``test``."""
+    return get_split_defaults()["seed_ranges"]
+
+
+# Module-level snapshot synced with config.json for callers referencing SEED_RANGES directly.
+SEED_RANGES: Dict[str, Tuple[int, int]] = get_seed_ranges()
 
 
 def validate_split_name(split: str) -> str:
@@ -77,7 +99,7 @@ def validate_seed_for_split(seed: int, split: str) -> int:
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise SplitLeakageError(f"Seed must be an integer, got {seed!r}.")
     seed_int = int(seed)
-    lo, hi = SEED_RANGES[norm_split]
+    lo, hi = get_seed_ranges()[norm_split]
     if not (lo <= seed_int < hi):
         raise SplitLeakageError(
             f"Seed {seed_int} is outside the exclusive '{norm_split}' seed range [{lo}, {hi})."
@@ -90,7 +112,7 @@ def derive_split_seed(split: str, episode_index: int) -> int:
     norm_split = validate_split_name(split)
     if isinstance(episode_index, bool) or not isinstance(episode_index, (int, np.integer)) or int(episode_index) < 0:
         raise SplitLeakageError(f"episode_index must be a non-negative integer, got {episode_index!r}.")
-    lo, hi = SEED_RANGES[norm_split]
+    lo, hi = get_seed_ranges()[norm_split]
     seed_int = lo + int(episode_index)
     if seed_int >= hi:
         raise SplitLeakageError(
@@ -105,12 +127,7 @@ def derive_split_seed(split: str, episode_index: int) -> int:
 
 
 def resolve_dataset_root(root_dir: Union[str, Path], marker_names: Sequence[str] = ()) -> Path:
-    """Resolves a dataset root directory, transparently handling nested GitHub-ZIP folders.
-
-    For example, if ``C:/.../empirical-traffic-gen-master`` contains a single nested
-    ``empirical-traffic-gen-master/`` directory holding the actual files, this returns
-    the inner directory without modifying anything on disk.
-    """
+    """Resolves a dataset root directory, transparently handling nested GitHub-ZIP folders."""
     base = Path(root_dir)
     if not base.exists() or not base.is_dir():
         raise FileNotFoundError(f"Dataset directory does not exist: {base}")
@@ -127,7 +144,7 @@ def resolve_dataset_root(root_dir: Union[str, Path], marker_names: Sequence[str]
 
 
 # --------------------------------------------------------------------------- #
-# Empirical Flow-Size CDFs (empirical-traffic-gen-master)
+# Empirical Flow-Size CDFs (DCTCP, VL2, FB_Hadoop)
 # --------------------------------------------------------------------------- #
 
 EMPIRICAL_CDF_FILENAMES: Dict[str, str] = {
@@ -142,8 +159,6 @@ EMPIRICAL_CDF_FILENAMES: Dict[str, str] = {
     "fb_web": "FB_CDF",
 }
 
-# Built-in exact tables mirroring DCTCP_CDF, VL2_CDF, and FB_CDF.
-# Used ONLY when explicitly opted in via allow_fallback=True (never silently on direct file loads).
 _BUILTIN_CDF_TABLES: Dict[str, Tuple[Tuple[float, float], ...]] = {
     "DCTCP_CDF": (
         (0.0, 0.0),
@@ -204,7 +219,7 @@ class EmpiricalFlowCDF:
     values_bytes: np.ndarray
     cdf_probs: np.ndarray
     source_path: Optional[str] = None
-    source_kind: str = "file"  # "file" or "builtin_fallback"
+    source_kind: str = "builtin_empirical"
 
     def __post_init__(self) -> None:
         vals = np.asarray(self.values_bytes, dtype=np.float64)
@@ -227,7 +242,6 @@ class EmpiricalFlowCDF:
             raise EmpiricalCDFError(
                 f"CDF '{self.name}' appears truncated: final probability is {probs[-1]:.6f} (< 0.999)."
             )
-        # Freeze read-only copies
         vals_ro = vals.copy()
         probs_ro = np.clip(probs.copy(), 0.0, 1.0)
         probs_ro[-1] = 1.0
@@ -246,7 +260,7 @@ class EmpiricalFlowCDF:
 
     @property
     def mean_bytes(self) -> float:
-        """Expected value matching ``EmpiricalRandomVariable::avg()`` in ``ranvar.cpp``."""
+        """Expected flow size in bytes using trapezoidal piecewise-linear integration."""
         avg = 0.0
         for i in range(len(self.values_bytes)):
             if i == 0:
@@ -259,7 +273,7 @@ class EmpiricalFlowCDF:
         return avg
 
     def inverse_cdf(self, u: Union[float, np.ndarray]) -> np.ndarray:
-        """Evaluates piecewise-linear inverse CDF matching ``ranvar.cpp`` interpolation."""
+        """Evaluates piecewise-linear inverse CDF."""
         u_arr = np.asarray(u, dtype=np.float64)
         u_clipped = np.clip(u_arr, 0.0, 1.0)
         return np.interp(u_clipped, self.cdf_probs, self.values_bytes)
@@ -284,7 +298,7 @@ class EmpiricalFlowCDF:
 
 
 def load_empirical_cdf(path: Union[str, Path], name: Optional[str] = None) -> EmpiricalFlowCDF:
-    """Strictly parses an empirical CDF file in 2-column ``<bytes> <cdf>`` or 3-column ``<bytes> <count> <cdf>`` format."""
+    """Strictly parses an empirical CDF file in 2-column ``<bytes> <cdf>`` or 3-column format."""
     cdf_path = Path(path)
     if not cdf_path.exists() or not cdf_path.is_file():
         raise FileNotFoundError(f"Empirical CDF file not found: {cdf_path}")
@@ -328,7 +342,7 @@ def load_empirical_cdf(path: Union[str, Path], name: Optional[str] = None) -> Em
 
 
 def get_builtin_empirical_cdf(profile_or_filename: str) -> EmpiricalFlowCDF:
-    """Returns a deterministic built-in empirical CDF table for offline/CI fallback."""
+    """Returns a self-contained published empirical CDF table (DCTCP, VL2, or FB_Hadoop)."""
     key = str(profile_or_filename).strip()
     canonical = EMPIRICAL_CDF_FILENAMES.get(key.lower(), key)
     if canonical not in _BUILTIN_CDF_TABLES:
@@ -344,12 +358,12 @@ def get_builtin_empirical_cdf(profile_or_filename: str) -> EmpiricalFlowCDF:
         values_bytes=vals,
         cdf_probs=probs,
         source_path=None,
-        source_kind="builtin_fallback",
+        source_kind="builtin_empirical",
     )
 
 
 def discover_empirical_cdfs(root_dir: Union[str, Path]) -> Dict[str, EmpiricalFlowCDF]:
-    """Discovers and loads all valid empirical CDF files from ``empirical-traffic-gen-master``."""
+    """Discovers and loads all valid empirical CDF files from a local directory."""
     resolved = resolve_dataset_root(root_dir, marker_names=("DCTCP_CDF", "VL2_CDF", "FB_CDF"))
     discovered: Dict[str, EmpiricalFlowCDF] = {}
     for filename in ("DCTCP_CDF", "VL2_CDF", "FB_CDF"):
@@ -362,9 +376,9 @@ def discover_empirical_cdfs(root_dir: Union[str, Path]) -> Dict[str, EmpiricalFl
 def resolve_empirical_cdf(
     profile: str,
     root_dir: Optional[Union[str, Path]] = None,
-    allow_fallback: bool = False,
+    allow_fallback: bool = True,
 ) -> EmpiricalFlowCDF:
-    """Resolves an empirical CDF by profile name, optionally falling back to built-in tables."""
+    """Resolves an empirical CDF by profile name, falling back to built-in tables when allowed."""
     canonical = EMPIRICAL_CDF_FILENAMES.get(str(profile).strip().lower())
     if canonical is None:
         raise EmpiricalCDFError(
@@ -391,7 +405,7 @@ def resolve_empirical_cdf(
 
 
 # --------------------------------------------------------------------------- #
-# Cluster Temporal Traces (clusterdata-master)
+# Cluster Temporal Traces (Built-In Alibaba-Style Envelope + Optional Local)
 # --------------------------------------------------------------------------- #
 
 CLUSTER_TRACE_RELPATHS: Dict[str, str] = {
@@ -403,15 +417,15 @@ CLUSTER_TRACE_RELPATHS: Dict[str, str] = {
 
 @dataclass(frozen=True)
 class ClusterTemporalTrace:
-    """Normalized chronological cluster load/burst trace extracted via bounded streaming."""
+    """Normalized chronological cluster load/burst trace."""
 
     trace_kind: str
     source_path: str
     bucket_seconds: int
-    timestamps_s: np.ndarray        # monotonic bin start timestamps (seconds)
-    raw_load: np.ndarray            # raw per-bucket intensity (e.g. job-instances or QPS)
-    load_factors: np.ndarray        # calibrated diurnal/load multiplier in [0.25, 2.20]
-    burst_flags: np.ndarray         # boolean burst indicator per bucket
+    timestamps_s: np.ndarray
+    raw_load: np.ndarray
+    load_factors: np.ndarray
+    burst_flags: np.ndarray
     entity_weights: Dict[str, float] = field(default_factory=dict)
     rows_scanned: int = 0
     rows_skipped: int = 0
@@ -444,15 +458,11 @@ class ClusterTemporalTrace:
         return int(len(self.timestamps_s))
 
     def map_entity_weights_to_hosts(self, hosts: Sequence[str]) -> Dict[str, float]:
-        """Deterministically maps trace tenant/container activity weights onto topology hosts.
-
-        Uses SHA-256 hashing so the mapping is 100% reproducible across Python processes
-        and independent of ``PYTHONHASHSEED``.
-        """
+        """Deterministically maps trace tenant/container weights onto topology hosts via SHA-256."""
         if not hosts:
             return {}
         n_hosts = len(hosts)
-        accum = np.ones(n_hosts, dtype=np.float64) * 0.25  # small floor so every host stays active
+        accum = np.ones(n_hosts, dtype=np.float64) * 0.25
         for entity_id, weight in self.entity_weights.items():
             if not math.isfinite(weight) or weight <= 0.0:
                 continue
@@ -474,18 +484,15 @@ def _normalize_load_series(
     """Calibrates raw per-bucket load into robust diurnal multipliers and burst flags."""
     arr = np.asarray(raw_load, dtype=np.float64)
     arr = np.maximum(0.0, arr)
-    positive = arr[arr > 0.0]
-    if len(positive) == 0:
+    if not np.any(arr > 0.0):
         raise ClusterTraceError("Trace has zero positive load across all buckets.")
 
-    # Use log1p compression for heavy-tailed arrival bursts so diurnal structure stays visible
     log_arr = np.log1p(arr)
     p10 = float(np.percentile(log_arr, 10))
     p50 = float(np.percentile(log_arr, 50))
     p95 = float(np.percentile(log_arr, 95))
     span = max(1e-6, p95 - p10)
 
-    # Center median around ~0.85x and p95 around ~1.55x, with spikes up to max_factor
     scaled = 0.85 + 0.70 * ((log_arr - p50) / span)
     load_factors = np.clip(scaled, min_factor, max_factor)
 
@@ -495,6 +502,74 @@ def _normalize_load_series(
     z_thresh = mean + 2.0 * std if std > 1e-9 else float("inf")
     burst_flags = (arr >= max(burst_thresh, 1e-9)) | (arr >= z_thresh)
     return load_factors, burst_flags
+
+
+def build_alibaba_cluster_envelope(
+    num_bins: int = 2_160,
+    bucket_seconds: int = 300,
+    seed: int = 42,
+) -> ClusterTemporalTrace:
+    """Builds a self-contained, deterministic Alibaba-style diurnal + burst cluster trace.
+
+    Requires zero external files/downloads. Default ``num_bins=2160`` at ``300 s`` models
+    7.5 continuous days with multi-harmonic diurnal cycles, weekday/weekend modulation,
+    AR(1) correlated fluctuations, episodic burst surges, and skewed tenant weights.
+    """
+    if num_bins < 30:
+        raise ClusterTraceError(f"num_bins must be >= 30, got {num_bins}.")
+    if bucket_seconds < 1:
+        raise ClusterTraceError(f"bucket_seconds must be >= 1, got {bucket_seconds}.")
+
+    rng = np.random.default_rng(int(seed))
+    idx = np.arange(num_bins, dtype=np.float64)
+    timestamps_s = idx * float(bucket_seconds)
+
+    bins_per_day = max(12.0, 86_400.0 / float(bucket_seconds))
+    phase_day = 2.0 * np.pi * idx / bins_per_day
+    phase_week = 2.0 * np.pi * idx / (7.0 * bins_per_day)
+
+    # Bimodal business-hour diurnal wave + mild weekly cycle
+    diurnal = (
+        18.0
+        + 10.5 * np.sin(phase_day - 0.5 * np.pi)
+        + 3.2 * np.sin(2.0 * phase_day - 0.8)
+        + 2.5 * np.cos(phase_week)
+    )
+
+    # AR(1) autocorrelated cluster arrival jitter
+    noise = np.zeros(num_bins, dtype=np.float64)
+    for i in range(1, num_bins):
+        noise[i] = 0.72 * noise[i - 1] + rng.normal(0.0, 2.2)
+
+    raw = np.maximum(1.0, diurnal + noise)
+
+    # Inject multi-step correlated burst windows (mimicking job/shuffle storms)
+    n_bursts = max(4, num_bins // 90)
+    burst_starts = rng.integers(5, max(6, num_bins - 6), size=n_bursts)
+    for start in burst_starts:
+        width = int(rng.integers(2, 5))
+        amp = float(rng.uniform(2.4, 4.2))
+        raw[start : min(num_bins, start + width)] *= amp
+
+    load_factors, burst_flags = _normalize_load_series(raw)
+
+    # Zipf-skewed tenant activity weights (64 logical cluster tenants)
+    ranks = np.arange(1, 65, dtype=np.float64)
+    zipf_w = 100.0 / (ranks ** 0.85)
+    entity_weights = {f"tenant_{r:03d}": float(w) for r, w in enumerate(zipf_w, start=1)}
+
+    return ClusterTemporalTrace(
+        trace_kind="alibaba_envelope",
+        source_path="builtin://alibaba_cluster_envelope",
+        bucket_seconds=int(bucket_seconds),
+        timestamps_s=timestamps_s,
+        raw_load=raw,
+        load_factors=load_factors,
+        burst_flags=burst_flags,
+        entity_weights=entity_weights,
+        rows_scanned=int(num_bins),
+        rows_skipped=0,
+    )
 
 
 def _aggregate_events_to_buckets(
@@ -512,7 +587,6 @@ def _aggregate_events_to_buckets(
     t_max = float(np.max(ts_arr))
     n_bins = int(math.floor((t_max - t_min) / bucket_seconds)) + 1
     if n_bins > max_buckets:
-        # Automatically widen bucket_seconds to stay bounded without dropping chronological span
         bucket_seconds = int(math.ceil((t_max - t_min) / max(1, max_buckets - 1)))
         n_bins = int(math.floor((t_max - t_min) / bucket_seconds)) + 1
 
@@ -529,7 +603,7 @@ def load_pai_job_trace(
     max_rows: int = 250_000,
     max_entities: int = 1_000,
 ) -> ClusterTemporalTrace:
-    """Streams Alibaba PAI GPU 100K job trace into a chronological load/burst series."""
+    """Streams an Alibaba PAI GPU job CSV into a chronological load/burst series."""
     path = Path(csv_path)
     if not path.is_file():
         raise FileNotFoundError(f"PAI job trace not found: {path}")
@@ -589,7 +663,7 @@ def load_genai_qps_trace(
     max_rows: int = 250_000,
     max_entities: int = 500,
 ) -> ClusterTemporalTrace:
-    """Streams ``cluster-trace-v2026-GenAI/qps.tar.gz`` (or extracted ``qps.csv``) without disk extraction."""
+    """Streams ``qps.tar.gz`` (or extracted ``qps.csv``) without disk extraction."""
     path = Path(archive_or_csv_path)
     if not path.is_file():
         raise FileNotFoundError(f"GenAI QPS trace not found: {path}")
@@ -662,7 +736,7 @@ def load_lora_request_trace(
     max_rows: int = 250_000,
     max_entities: int = 1_000,
 ) -> ClusterTemporalTrace:
-    """Streams ``cluster-trace-v2026-GenAI/lora_request_trace.csv`` into chronological arrival buckets."""
+    """Streams ``lora_request_trace.csv`` into chronological arrival buckets."""
     path = Path(csv_path)
     if not path.is_file():
         raise FileNotFoundError(f"LoRA request trace not found: {path}")
@@ -713,7 +787,7 @@ def load_lora_request_trace(
 
 
 def discover_cluster_traces(root_dir: Union[str, Path]) -> Dict[str, Path]:
-    """Discovers available supported cluster temporal trace files under ``clusterdata-master``."""
+    """Discovers available supported cluster temporal trace files under a local directory."""
     resolved = resolve_dataset_root(
         root_dir,
         marker_names=("cluster-trace-gpu-v2020", "cluster-trace-v2026-GenAI"),
@@ -727,28 +801,43 @@ def discover_cluster_traces(root_dir: Union[str, Path]) -> Dict[str, Path]:
 
 
 def load_cluster_temporal_trace(
-    root_dir: Union[str, Path],
-    trace_kind: str = "pai_jobs",
+    root_dir: Optional[Union[str, Path]] = None,
+    trace_kind: str = "alibaba_envelope",
     bucket_seconds: Optional[int] = None,
     max_rows: int = 250_000,
+    allow_builtin_fallback: bool = True,
 ) -> ClusterTemporalTrace:
-    """Loads a named cluster temporal trace from ``clusterdata-master``."""
+    """Loads a cluster temporal trace (built-in Alibaba-style envelope or local trace file)."""
     kind = str(trace_kind).strip().lower()
+    if kind == "alibaba_envelope":
+        return build_alibaba_cluster_envelope(bucket_seconds=bucket_seconds or 300)
+
     if kind not in CLUSTER_TRACE_RELPATHS:
         raise ClusterTraceError(
-            f"Unsupported trace_kind '{trace_kind}'. Expected one of {sorted(CLUSTER_TRACE_RELPATHS.keys())}."
+            f"Unsupported trace_kind '{trace_kind}'. "
+            f"Expected 'alibaba_envelope' or one of {sorted(CLUSTER_TRACE_RELPATHS.keys())}."
         )
-    available = discover_cluster_traces(root_dir)
-    if kind not in available:
-        raise FileNotFoundError(
-            f"Cluster trace '{kind}' not found under {root_dir!r}. Available: {sorted(available.keys())}."
-        )
-    path = available[kind]
-    if kind == "pai_jobs":
-        return load_pai_job_trace(path, bucket_seconds=bucket_seconds or 300, max_rows=max_rows)
-    if kind == "genai_qps":
-        return load_genai_qps_trace(path, bucket_seconds=bucket_seconds or 60, max_rows=max_rows)
-    return load_lora_request_trace(path, bucket_seconds=bucket_seconds or 900, max_rows=max_rows)
+
+    if root_dir is not None:
+        try:
+            available = discover_cluster_traces(root_dir)
+            if kind in available:
+                path = available[kind]
+                if kind == "pai_jobs":
+                    return load_pai_job_trace(path, bucket_seconds=bucket_seconds or 300, max_rows=max_rows)
+                if kind == "genai_qps":
+                    return load_genai_qps_trace(path, bucket_seconds=bucket_seconds or 60, max_rows=max_rows)
+                return load_lora_request_trace(path, bucket_seconds=bucket_seconds or 900, max_rows=max_rows)
+        except FileNotFoundError:
+            if not allow_builtin_fallback:
+                raise
+
+    if allow_builtin_fallback:
+        return build_alibaba_cluster_envelope(bucket_seconds=bucket_seconds or 300)
+
+    raise FileNotFoundError(
+        f"Cluster trace '{kind}' not found under {root_dir!r} and allow_builtin_fallback=False."
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -764,7 +853,7 @@ class TemporalTraceSplit:
     trace_kind: str
     source_path: str
     global_start_idx: int
-    global_end_idx: int  # exclusive
+    global_end_idx: int
     bucket_seconds: int
     timestamps_s: np.ndarray
     load_factors: np.ndarray
@@ -797,7 +886,7 @@ class TemporalTraceSplit:
 
     @property
     def seed_range(self) -> Tuple[int, int]:
-        return SEED_RANGES[self.split_name]
+        return get_seed_ranges()[self.split_name]
 
     def get_step(self, local_step: int, loop: bool = False) -> Tuple[float, bool]:
         """Returns ``(load_factor, is_burst)`` strictly within this split's window."""
@@ -849,42 +938,46 @@ class TemporalTraceSplit:
 
 def split_temporal_trace(
     trace: ClusterTemporalTrace,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
-    embargo_steps: int = 2,
+    train_ratio: Optional[float] = None,
+    val_ratio: Optional[float] = None,
+    embargo_steps: Optional[int] = None,
 ) -> Dict[str, TemporalTraceSplit]:
     """Splits a chronological ``ClusterTemporalTrace`` into non-overlapping train/val/test slices.
 
-    An explicit ``embargo_steps`` gap is dropped between ``train`` -> ``val`` and
-    ``val`` -> ``test`` so persistent multi-step flows or short-term autocorrelation
-    at split boundaries cannot leak across splits.
+    Defaults for ``train_ratio``, ``val_ratio``, and ``embargo_steps`` are loaded
+    dynamically from ``config.json["splits"]`` while allowing explicit overrides.
     """
-    if not (0.0 < train_ratio < 1.0) or not (0.0 < val_ratio < 1.0) or (train_ratio + val_ratio >= 1.0):
+    defaults = get_split_defaults()
+    tr_ratio = float(defaults["train_ratio"]) if train_ratio is None else float(train_ratio)
+    va_ratio = float(defaults["val_ratio"]) if val_ratio is None else float(val_ratio)
+    embargo = int(defaults["embargo_steps"]) if embargo_steps is None else int(embargo_steps)
+
+    if not (0.0 < tr_ratio < 1.0) or not (0.0 < va_ratio < 1.0) or (tr_ratio + va_ratio >= 1.0):
         raise SplitLeakageError(
-            f"Invalid split ratios: train_ratio={train_ratio}, val_ratio={val_ratio}."
+            f"Invalid split ratios: train_ratio={tr_ratio}, val_ratio={va_ratio}."
         )
-    if embargo_steps < 0:
-        raise SplitLeakageError(f"embargo_steps must be >= 0, got {embargo_steps}.")
+    if embargo < 0:
+        raise SplitLeakageError(f"embargo_steps must be >= 0, got {embargo}.")
 
     n = trace.length
-    usable = n - 2 * embargo_steps
+    usable = n - 2 * embargo
     if usable < 6:
         raise SplitLeakageError(
-            f"Trace length {n} is too small for train/val/test split with embargo_steps={embargo_steps}."
+            f"Trace length {n} is too small for train/val/test split with embargo_steps={embargo}."
         )
 
-    n_train = max(2, int(math.floor(usable * train_ratio)))
-    n_val = max(2, int(math.floor(usable * val_ratio)))
+    n_train = max(2, int(math.floor(usable * tr_ratio)))
+    n_val = max(2, int(math.floor(usable * va_ratio)))
     n_test = usable - n_train - n_val
     if n_test < 2:
         raise SplitLeakageError(
-            f"Insufficient test buckets ({n_test}) for trace length {n} and ratios ({train_ratio}, {val_ratio})."
+            f"Insufficient test buckets ({n_test}) for trace length {n} and ratios ({tr_ratio}, {va_ratio})."
         )
 
     train_start, train_end = 0, n_train
-    val_start = train_end + embargo_steps
+    val_start = train_end + embargo
     val_end = val_start + n_val
-    test_start = val_end + embargo_steps
+    test_start = val_end + embargo
     test_end = test_start + n_test
 
     splits: Dict[str, TemporalTraceSplit] = {}
@@ -906,7 +999,6 @@ def split_temporal_trace(
             entity_weights=dict(trace.entity_weights),
         )
 
-    # Self-verify strict chronological non-overlap
     splits["train"].assert_disjoint(splits["val"])
     splits["val"].assert_disjoint(splits["test"])
     splits["train"].assert_disjoint(splits["test"])

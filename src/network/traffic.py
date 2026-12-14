@@ -3,19 +3,18 @@ Dynamic Traffic Matrix & Flow Generator for Data Center Networks.
 
 Supports both:
   - Legacy synthetic profiles (``diurnal``, ``datacenter_pareto``, ``flash_crowd``)
-    for 100% backward compatibility with existing simulations and unit tests.
+    preserving CC-02 host-quota accounting and REV-06 k=4/k=6 calibrations.
   - Empirical & hybrid datacenter profiles (``dctcp_web_search``, ``vl2_data_mining``,
-    ``fb_hadoop``, ``hybrid_dc``) driven by empirical flow-size CDFs
-    (``empirical-traffic-gen-master``), chronological cluster temporal load/burst
-    traces (``clusterdata-master``), multi-step persistent elephant flow lifetimes,
-    and rack / intra-pod / inter-pod locality for Fat-Tree (k=4, k=6) and WAN topologies.
+    ``fb_hadoop``, ``hybrid_dc``) driven by published heavy-tailed CDFs (DCTCP, VL2,
+    FB_Hadoop), Alibaba-style chronological cluster load/burst splits, multi-step
+    persistent elephant flows, and Fat-Tree rack/pod/cross-pod locality (plus NSFNET).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
+from typing import Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
@@ -97,8 +96,8 @@ class TrafficGenerator:
         base_demand_mbps: float = 80.0,
         inter_pod_ratio: float = 0.65,
         seed: int = 42,
-        empirical_cdf: Optional[EmpiricalFlowCDF] = None,
-        temporal_split: Optional[TemporalTraceSplit] = None,
+        empirical_cdf: Optional["EmpiricalFlowCDF"] = None,
+        temporal_split: Optional["TemporalTraceSplit"] = None,
         locality_config: Optional[LocalityConfig] = None,
         split: Optional[str] = None,
         enforce_split_seed: bool = False,
@@ -112,7 +111,6 @@ class TrafficGenerator:
         self.inter_pod_ratio = inter_pod_ratio
         self.seed = int(seed)
 
-        # Validate split & seed alignment when requested
         resolved_split: Optional[str] = None
         if split is not None or temporal_split is not None or enforce_split_seed:
             from src.data.dc_traffic_loader import (
@@ -149,15 +147,15 @@ class TrafficGenerator:
         # Empirical & hybrid datacenter traffic configuration
         self.empirical_data_root = empirical_data_root
         self.allow_cdf_fallback = bool(allow_cdf_fallback)
-        self._explicit_empirical_cdf: Optional[EmpiricalFlowCDF] = empirical_cdf
-        self.empirical_cdf: Optional[EmpiricalFlowCDF] = empirical_cdf
-        self.temporal_split: Optional[TemporalTraceSplit] = temporal_split
+        self._explicit_empirical_cdf: Optional["EmpiricalFlowCDF"] = empirical_cdf
+        self.empirical_cdf: Optional["EmpiricalFlowCDF"] = empirical_cdf
+        self.temporal_split: Optional["TemporalTraceSplit"] = temporal_split
         self.temporal_start_step = max(0, int(temporal_start_step))
         self.temporal_loop = bool(temporal_loop)
         self._explicit_locality_config: Optional[LocalityConfig] = locality_config
         self.locality_config: Optional[LocalityConfig] = locality_config
 
-        # Precompute topology locality buckets (works cleanly for Fat-Tree k=4/k=6 and flat/WAN)
+        # Precompute topology locality buckets (Fat-Tree k=4/k=6 and flat/WAN)
         self._host_meta: Dict[str, Optional[Tuple[str, str, str]]] = {
             h: _parse_fattree_host(h) for h in self.hosts
         }
@@ -169,7 +167,6 @@ class TrafficGenerator:
         self._inter_pod_peers: Dict[str, List[str]] = {}
         self._build_locality_index()
 
-        # Optional deterministic host weights from cluster trace entity affinity
         self._host_probs: Optional[np.ndarray] = None
         self._refresh_host_weights()
 
@@ -226,7 +223,6 @@ class TrafficGenerator:
             "vl2_data_mining",
             "fb_hadoop",
         ):
-            # If caller explicitly bound a CDF matching this profile, reuse it
             return self.empirical_cdf
         return resolve_empirical_cdf(
             self.workload_profile,
@@ -261,7 +257,6 @@ class TrafficGenerator:
 
     def set_burst_mode(self, enabled: bool):
         if self.burst_mode != bool(enabled):
-            # Clear persistent flows on burst state change so burst hits/stops immediately
             self._active_persistent_flows = []
         self.burst_mode = bool(enabled)
 
@@ -281,57 +276,45 @@ class TrafficGenerator:
     def get_diurnal_factor(self, step: int) -> float:
         """
         Returns the temporal load multiplier for ``step``.
-        When a ``temporal_split`` is attached and an empirical/hybrid profile is active
-        (or ``hybrid_dc`` is selected), reads strictly from the non-overlapping trace split;
-        otherwise preserves the legacy diurnal/Pareto/flash_crowd curves.
+        When a ``temporal_split`` is attached and an empirical/hybrid profile is active,
+        reads strictly from the non-overlapping trace split; otherwise preserves the
+        legacy diurnal/Pareto/flash_crowd curves.
         """
         if self.temporal_split is not None and self._is_empirical_profile():
             load_factor, _ = self._get_temporal_step_signal(step)
             return float(load_factor)
 
         if self.workload_profile == "flash_crowd":
-            return 2.5  # Constant sustained high-intensity stress
+            return 2.5
         elif self.workload_profile == "datacenter_pareto":
-            # Bimodal day/night with sharp spikes
             period = 120
             cycle = (step % period) / period
             factor = 0.60 + 0.50 * np.sin(2 * np.pi * cycle - (np.pi / 2))
             return float(np.clip(factor, 0.25, 1.4))
         else:
-            period = 120  # 120 simulation steps = 1 full day cycle
+            period = 120
             cycle = (step % period) / period
-            # Shifted cosine wave: peaks at midday, troughs at midnight
             factor = 0.75 + 0.45 * np.sin(2 * np.pi * cycle - (np.pi / 2))
             return float(np.clip(factor, 0.3, 1.3))
 
-    def _sample_empirical_flow_spec(self, cdf: EmpiricalFlowCDF) -> Tuple[int, float, int]:
-        """Samples ``(flow_size_bytes, raw_mbps, duration_steps)`` from an empirical CDF.
-
-        Maps heavy-tailed byte sizes into realistic per-step flow bitrates (Mbps) and
-        multi-step persistent lifetimes (short mice vs multi-step elephants) while staying
-        calibrated to the empirical CDF's dynamic range.
-        """
+    def _sample_empirical_flow_spec(self, cdf: "EmpiricalFlowCDF") -> Tuple[int, float, int]:
+        """Samples ``(flow_size_bytes, raw_mbps, duration_steps)`` from an empirical CDF."""
         size_bytes = float(cdf.sample_bytes(self.np_random, size=1)[0])
         size_bytes = max(1.0, size_bytes)
         max_b = max(10_000.0, cdf.max_bytes)
 
-        # Log-normalized quantile proxy in [0, 1] across the CDF's support
         log_pos = math.log10(size_bytes + 10.0) / math.log10(max_b + 10.0)
         log_pos = float(np.clip(log_pos, 0.0, 1.0))
 
-        # Mice vs medium vs elephant flow classification
         if size_bytes >= 2_000_000.0 or log_pos >= 0.78:
-            # Elephant flow: high throughput and multi-step persistence
             raw_mbps = float(self.np_random.uniform(240.0, 760.0)) * (0.75 + 0.35 * log_pos)
             duration_steps = int(self.np_random.randint(4, 11))
             if size_bytes >= 50_000_000.0:
                 duration_steps = int(self.np_random.randint(7, 13))
         elif size_bytes >= 100_000.0 or log_pos >= 0.50:
-            # Medium flow
             raw_mbps = float(self.np_random.uniform(60.0, 220.0)) * (0.75 + 0.35 * log_pos)
             duration_steps = int(self.np_random.randint(2, 5))
         else:
-            # Mouse flow: short-lived, low rate
             raw_mbps = float(self.np_random.uniform(10.0, 60.0))
             duration_steps = 1
 
@@ -357,7 +340,6 @@ class TrafficGenerator:
             return None
 
         if not self._is_fattree_hosts:
-            # Non-Fat-Tree topology (e.g. Abilene / NSFNET / generic hosts)
             candidates = [
                 h for h in self.hosts
                 if h != src
@@ -413,8 +395,6 @@ class TrafficGenerator:
         if empirical_mode:
             is_burst = self.burst_mode or trace_burst
         elif host_count > 16:
-            # For k=6 DCN (>16 hosts), burst only triggers on explicit burst_mode or flash_crowd
-            # so night/normal traffic evolves smoothly without unprompted 3.5x random noise spikes.
             stochastic_burst = (self.workload_profile == "flash_crowd")
             is_burst = self.burst_mode or stochastic_burst
         else:
@@ -422,33 +402,29 @@ class TrafficGenerator:
             is_burst = self.burst_mode or stochastic_burst
 
         if host_count > 16 and not empirical_mode:
-            # Calibrated Fat-Tree k=6 Data Center Demand Curve (0 - 3800 Mbps physical capacity)
-            # Gentle ±10% natural wave around the selected intensity so manual presets (35%, 85%, 145%)
-            # stay true to their regime instead of being distorted 4x by the 120-step clock.
             natural_wave = 1.0 + 0.10 * float(np.sin(self.current_step * 0.45))
             if self.burst_mode:
-                # Dynamic multi-step burst wave: surges across 7-core, 8-core, and 9-core regimes
-                burst_osc = 0.5 * (1.0 + float(np.sin(self.current_step * 0.85)))  # 0.0 to 1.0
+                burst_osc = 0.5 * (1.0 + float(np.sin(self.current_step * 0.85)))
                 base_burst_mbps = 750.0 + float(self.traffic_intensity) * 950.0
                 target_total_mbps = min(3550.0, base_burst_mbps + burst_osc * 1450.0)
             else:
                 inten = float(self.traffic_intensity)
                 if inten <= 0.26:
-                    base_mbps = 48.0 * (inten / 0.22)          # ~48 Mbps  -> 1 Core
+                    base_mbps = 48.0 * (inten / 0.22)
                 elif inten <= 0.42:
-                    base_mbps = 115.0 * (inten / 0.35)         # ~115 Mbps -> 2 Cores
+                    base_mbps = 115.0 * (inten / 0.35)
                 elif inten <= 0.68:
-                    base_mbps = 235.0 * (inten / 0.55)         # ~235 Mbps -> 3 Cores
+                    base_mbps = 235.0 * (inten / 0.55)
                 elif inten <= 0.98:
-                    base_mbps = 490.0 * (inten / 0.85)         # ~490 Mbps -> 4 Cores
+                    base_mbps = 490.0 * (inten / 0.85)
                 elif inten <= 1.28:
-                    base_mbps = 880.0 * (inten / 1.15)         # ~880 Mbps -> 6 Cores
+                    base_mbps = 880.0 * (inten / 1.15)
                 elif inten <= 1.65:
-                    base_mbps = 1480.0 * (inten / 1.45)        # ~1480 Mbps -> 7 Cores
+                    base_mbps = 1480.0 * (inten / 1.45)
                 elif inten <= 2.05:
-                    base_mbps = 2250.0 * (inten / 1.85)        # ~2250 Mbps -> 8 Cores
+                    base_mbps = 2250.0 * (inten / 1.85)
                 else:
-                    base_mbps = min(3550.0, 3200.0 * (inten / 2.40))  # ~3200 Mbps -> 9 Cores
+                    base_mbps = min(3550.0, 3200.0 * (inten / 2.40))
                 target_total_mbps = base_mbps * natural_wave
 
             base_flows = max(12, int(round(host_count * 0.40)))
@@ -467,13 +443,13 @@ class TrafficGenerator:
             if is_burst:
                 target_flow_count = min(max(target_flow_count, int(round(target_flow_count * 1.25))), host_count * 2)
         else:
+            # Preserved REV-06 k=4 synthetic calibration
             multiplier = diurnal_factor * self.traffic_intensity
             if is_burst:
                 multiplier *= self.burst_multiplier
-            base_flows = max(10, int(round(host_count * 0.40)))
-            target_flow_count = max(6, int(round(base_flows * (self.traffic_intensity ** 0.85))))
+            target_flow_count = max(6, int(round(active_flow_count * (self.traffic_intensity ** 0.85))))
             if is_burst:
-                target_flow_count = int(round(target_flow_count * 1.35))
+                target_flow_count = int(round(target_flow_count * 1.6))
 
         demands: List[FlowDemand] = []
         selected_pairs: Set[Tuple[str, str]] = set()
@@ -481,7 +457,6 @@ class TrafficGenerator:
         dst_counts: Dict[str, int] = {}
         max_flows_per_host = max(2, int(np.ceil(target_flow_count / max(1, host_count / 2))))
 
-        # Carry over multi-step persistent flows (k=6 DCN legacy OR any empirical/hybrid DC profile)
         enable_persistence = (host_count > 16) or empirical_mode
         if enable_persistence and self._active_persistent_flows:
             scale_ratio = float(np.clip(multiplier / max(0.05, self._last_multiplier), 0.35, 2.5))
@@ -506,7 +481,7 @@ class TrafficGenerator:
                     src_counts[pf.src] = src_counts.get(pf.src, 0) + 1
                     dst_counts[pf.dst] = dst_counts.get(pf.dst, 0) + 1
 
-        active_cdf: Optional[EmpiricalFlowCDF] = self._resolve_active_cdf() if empirical_mode else None
+        active_cdf = self._resolve_active_cdf() if empirical_mode else None
 
         attempts = 0
         max_attempts = max(250, target_flow_count * 15)
@@ -543,29 +518,26 @@ class TrafficGenerator:
                 )
                 continue
 
-            # Legacy synthetic path (preserved identically for backward compatibility)
+            # Legacy synthetic path (CC-02 host quota check BEFORE consuming quota)
             src, dst = self.np_random.choice(self.hosts, size=2, replace=False)
             if (src, dst) in selected_pairs:
                 continue
             if src_counts.get(src, 0) >= max_flows_per_host or dst_counts.get(dst, 0) >= max_flows_per_host:
                 continue
 
-            src_counts[src] = src_counts.get(src, 0) + 1
-            dst_counts[dst] = dst_counts.get(dst, 0) + 1
-            selected_pairs.add((src, dst))
-
-            # Robust pod extraction (works for FatTree h_0_0_0 and WAN h_sea)
             src_pod = src.split("_")[1] if len(src.split("_")) > 1 else src
             dst_pod = dst.split("_")[1] if len(dst.split("_")) > 1 else dst
             is_inter_pod = (src_pod != dst_pod)
 
-            # Modulate probability based on inter_pod_ratio
+            # Modulate probability based on inter_pod_ratio BEFORE consuming host/pair quotas (CC-02)
             if is_inter_pod and self.np_random.rand() > self.inter_pod_ratio:
                 continue
 
-            # Demand size: log-normal or Pareto distribution (mice vs elephant flows)
+            src_counts[src] = src_counts.get(src, 0) + 1
+            dst_counts[dst] = dst_counts.get(dst, 0) + 1
+            selected_pairs.add((src, dst))
+
             if self.workload_profile == "datacenter_pareto":
-                # 80/20 rule: 80% mice flows (10-80 Mbps), 20% elephant flows (400-900 Mbps)
                 if self.np_random.rand() < 0.80:
                     raw_mbps = float(self.np_random.uniform(15.0, 75.0))
                 else:

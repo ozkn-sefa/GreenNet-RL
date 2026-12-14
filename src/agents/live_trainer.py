@@ -60,9 +60,6 @@ TOPOLOGY_ALIASES: Dict[str, str] = {
     "nsfnet": "nsfnet",
     "wan": "nsfnet",
     "nsfnet_wan": "nsfnet",
-    "abilene": "abilene",
-    "abilenetopology": "abilene",
-    "abilene_wan": "abilene",
 }
 
 # Shared algorithm training hyperparameters used by both LiveTrainingManager and validators.
@@ -235,8 +232,6 @@ def resolve_existing_checkpoint(
     if algo is not None:
         v_algo = validate_algorithm(algo)
         candidates.append((resolve_model_save_path(v_algo, canonical_topo, models_dir=trusted_root), v_algo))
-        if v_algo == "PPO" and canonical_topo == "abilene":
-            candidates.append(((trusted_root / "abilene_full_training" / "best_model.zip").resolve(strict=False), "PPO"))
         if v_algo == "PPO" and canonical_topo == "fattree_k4":
             candidates.append(((trusted_root / "ppo_green_agent.zip").resolve(strict=False), "PPO"))
     else:
@@ -248,8 +243,6 @@ def resolve_existing_checkpoint(
         topo_specific.sort(key=lambda item: item[0], reverse=True)
         for _, p, cand_algo in topo_specific:
             candidates.append((p, cand_algo))
-        if canonical_topo == "abilene":
-            candidates.append(((trusted_root / "abilene_full_training" / "best_model.zip").resolve(strict=False), "PPO"))
         if canonical_topo == "fattree_k4":
             candidates.append(((trusted_root / "ppo_green_agent.zip").resolve(strict=False), "PPO"))
 

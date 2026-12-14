@@ -20,14 +20,27 @@ _K4_ACTIONS = {1: 0, 2: 2, 3: 4, 4: 7}
 
 
 def resolve_action(env: Optional[Any], level: int) -> int:
-    """Maps logical level (1=lowest .. 4=all cores) to an action index valid for `env`."""
+    """Maps logical level (1=lowest capacity .. 4=full capacity) to an action index valid for `env`.
+
+    Supports both core-sleep environments (by active core count) and link-level environments
+    (by active non-sleeping link count, CC-05).
+    """
     if env is None or not hasattr(env, "core_actions"):
         return _K4_ACTIONS[level]
+    n_actions = len(env.core_actions)
     if level >= 4:
-        return int(len(env.core_actions) - 1)  # last action always = all cores
+        return int(getattr(env, "full_action", n_actions - 1))
+
+    if getattr(env, "is_link_level", False) and hasattr(env, "sleeping_links"):
+        # Rank actions from most sleeping links (lowest capacity) to fewest sleeping links (highest capacity)
+        ranked = sorted(range(n_actions), key=lambda a: (-len(env.sleeping_links[a]), a))
+        idx = int(round((_LEVEL_FRACTION[level] - 0.25) / 0.75 * (n_actions - 1)))
+        idx = max(0, min(n_actions - 1, idx))
+        return int(ranked[idx])
+
     num_cores = len(env.core_switches)
     target = max(1, int(round(_LEVEL_FRACTION[level] * num_cores)))
-    best = min(range(len(env.core_actions)), key=lambda a: (abs(len(env.core_actions[a]) - target), a))
+    best = min(range(n_actions), key=lambda a: (abs(len(env.core_actions[a]) - target), a))
     return int(best)
 
 
@@ -73,24 +86,30 @@ class StaticHeuristicAgent:
 
 class ThresholdLoadAgent:
     """
-    Reactive threshold agent: adjusts core count based on observed total traffic demand.
+    Reactive threshold agent: adjusts active capacity based on observed normalized traffic demand
+    using configured ``low_thresh``, midpoint, and ``high_thresh`` boundaries (CC-05).
     """
 
-    def __init__(self, low_thresh: float = 0.3, high_thresh: float = 0.7, env: Optional[Any] = None):
+    def __init__(self, low_thresh: float = 0.15, high_thresh: float = 0.55, env: Optional[Any] = None):
+        if low_thresh < 0.0 or high_thresh <= low_thresh:
+            raise ValueError(
+                f"ThresholdLoadAgent requires 0 <= low_thresh < high_thresh, got ({low_thresh}, {high_thresh})."
+            )
         self.name = "Load-Threshold Reactive"
-        self.low_thresh = low_thresh
-        self.high_thresh = high_thresh
+        self.low_thresh = round(float(low_thresh), 5)
+        self.high_thresh = round(float(high_thresh), 5)
+        self.mid_thresh = round(0.5 * (self.low_thresh + self.high_thresh), 5)
         self.actions = [resolve_action(env, lv) for lv in (1, 2, 3, 4)]
 
     def predict(self, observation: np.ndarray, deterministic: bool = True) -> int:
         # observation[-2] is normalized total demand (demand / 10000.0)
         norm_demand = round(float(observation[-2]), 5)
 
-        if norm_demand < 0.15:
-            return self.actions[0]  # 1 Core
-        elif norm_demand < 0.35:
-            return self.actions[1]  # 2 Cores
-        elif norm_demand < 0.55:
-            return self.actions[2]  # 3 Cores
+        if norm_demand < self.low_thresh:
+            return self.actions[0]  # Lowest capacity
+        elif norm_demand < self.mid_thresh:
+            return self.actions[1]  # Low-mid capacity
+        elif norm_demand < self.high_thresh:
+            return self.actions[2]  # Mid-high capacity
         else:
-            return self.actions[3]  # all Cores
+            return self.actions[3]  # Full capacity

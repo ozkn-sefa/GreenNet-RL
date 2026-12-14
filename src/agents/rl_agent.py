@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from src.config import get_config_section
 from src.agents.checkpoint_bundle import (
     METADATA_SCHEMA_VERSION as CHECKPOINT_METADATA_SCHEMA_VERSION,
     BundlePublicationRecoveredError,
@@ -136,7 +137,7 @@ class GreenRLAgent:
         env: gym.Env,
         algo: str = "PPO",
         model_path: Optional[str] = None,
-        learning_rate: float = 3e-4,
+        learning_rate: Optional[float] = None,
         seed: int = 42,
         use_shield: bool = True,
         device: str = "auto",
@@ -145,7 +146,7 @@ class GreenRLAgent:
         norm_obs: bool = False,
         norm_reward: bool = True,
         clip_reward: Optional[float] = None,
-        gamma: float = 0.98,
+        gamma: Optional[float] = None,
         allow_heuristic_fallback: bool = False,
         auto_load: bool = False,
     ):
@@ -162,6 +163,14 @@ class GreenRLAgent:
         self.algo_name = str(algo).strip().upper()
         if self.algo_name not in {"PPO", "DQN"}:
             raise ValueError(f"Unsupported algorithm: {algo}. Choose PPO or DQN.")
+
+        agents_cfg = get_config_section("agents")
+        algo_cfg = agents_cfg.get(self.algo_name.lower(), {})
+        if learning_rate is None:
+            learning_rate = float(algo_cfg.get("learning_rate", agents_cfg["learning_rate"]))
+        if gamma is None:
+            gamma = float(agents_cfg["gamma"])
+
         if not math.isfinite(float(gamma)) or not (0.0 < float(gamma) <= 1.0):
             raise ValueError(f"gamma must be finite and in (0, 1], got {gamma!r}.")
 
@@ -285,7 +294,10 @@ class GreenRLAgent:
         """
         base_env = self._get_base_env()
         core_switches = getattr(base_env, "core_switches", [])
-        policy_kwargs = dict(net_arch=dict(pi=[128, 128], vf=[128, 128]))
+        agents_cfg = get_config_section("agents")
+        ppo_cfg = agents_cfg["ppo"]
+        dqn_cfg = agents_cfg["dqn"]
+        policy_kwargs = dict(net_arch=ppo_cfg["net_arch"])
         if len(core_switches) == 9:
             policy_kwargs["features_extractor_class"] = GreenDCNFeaturesExtractor
             policy_kwargs["features_extractor_kwargs"] = dict(num_cores=9)
@@ -295,13 +307,13 @@ class GreenRLAgent:
                 policy="MlpPolicy",
                 env=self.env,
                 learning_rate=lr,
-                n_steps=256,
-                batch_size=64,
-                n_epochs=10,
+                n_steps=int(ppo_cfg["n_steps"]),
+                batch_size=int(ppo_cfg["batch_size"]),
+                n_epochs=int(ppo_cfg["n_epochs"]),
                 gamma=self.gamma,
-                gae_lambda=0.95,
-                clip_range=0.2,
-                ent_coef=0.02,
+                gae_lambda=float(ppo_cfg["gae_lambda"]),
+                clip_range=float(ppo_cfg["clip_range"]),
+                ent_coef=float(ppo_cfg["ent_coef"]),
                 policy_kwargs=policy_kwargs,
                 verbose=0,
                 seed=seed,
@@ -312,17 +324,17 @@ class GreenRLAgent:
                 policy="MlpPolicy",
                 env=self.env,
                 learning_rate=lr,
-                buffer_size=10000,
-                learning_starts=500,
-                batch_size=64,
-                tau=1.0,
+                buffer_size=int(dqn_cfg["buffer_size"]),
+                learning_starts=int(dqn_cfg["learning_starts"]),
+                batch_size=int(dqn_cfg["batch_size"]),
+                tau=float(dqn_cfg["tau"]),
                 gamma=self.gamma,
-                train_freq=4,
-                gradient_steps=1,
-                target_update_interval=250,
-                exploration_fraction=0.2,
-                exploration_initial_eps=1.0,
-                exploration_final_eps=0.05,
+                train_freq=int(dqn_cfg["train_freq"]),
+                gradient_steps=int(dqn_cfg["gradient_steps"]),
+                target_update_interval=int(dqn_cfg["target_update_interval"]),
+                exploration_fraction=float(dqn_cfg["exploration_fraction"]),
+                exploration_initial_eps=float(dqn_cfg["exploration_initial_eps"]),
+                exploration_final_eps=float(dqn_cfg["exploration_final_eps"]),
                 verbose=0,
                 seed=seed,
                 device=self.device,

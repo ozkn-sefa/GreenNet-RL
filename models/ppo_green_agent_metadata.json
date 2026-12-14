@@ -1,0 +1,56 @@
+{
+  "action_space_n": 8,
+  "algo": "PPO",
+  "bundle": {
+    "bundle_id": "20d21edcb8e842ad9156a92dbbb7f0bd",
+    "components": {
+      "model": {
+        "bytes": 615636,
+        "sha256": "71a5d9a815a2f9d9ecc026582c80b4763c3511578a70666f47ca80d2bfd2e9d9"
+      },
+      "vecnormalize": {
+        "bytes": 2163,
+        "sha256": "ea3a827bb7b867ce43427aa7b20c42e6e17f68076f5865abefd21050c0602fe0"
+      }
+    },
+    "created_utc": "2026-12-14T10:02:57.978745+00:00",
+    "schema_version": 1
+  },
+  "gamma": 0.98,
+  "green_mode": "switch_sleep",
+  "has_replay_buffer": false,
+  "learning_rate": 0.0003,
+  "norm_obs": false,
+  "norm_reward": true,
+  "num_timesteps": 15000,
+  "observation_space_shape": [
+    55
+  ],
+  "policy_origin": "pure_ppo",
+  "promoted_from": {
+    "bundle_id": "0ea83a13270644479f2bb20d0240d294",
+    "source": "ppo_green_agent_fattree_k4.zip"
+  },
+  "reward_cfg": {
+    "congestion": 1.0,
+    "delay": 1.0,
+    "energy": 1.0,
+    "loss": 1.0,
+    "override": 1.0,
+    "switching": 1.0,
+    "wakeup": 1.0,
+    "waste": 1.0
+  },
+  "reward_scale": 1.0,
+  "schema_version": 2,
+  "topology_type": "fattree_k4",
+  "use_vec_normalize": true,
+  "vecnormalize_config": {
+    "clip_obs": 10.0,
+    "clip_reward": null,
+    "epsilon": 1e-08,
+    "gamma": 0.98,
+    "norm_obs": false,
+    "norm_reward": true
+  }
+}

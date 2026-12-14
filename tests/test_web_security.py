@@ -489,7 +489,7 @@ def test_dqn_rejects_timesteps_below_first_gradient_update(
         ("ppo", "PPO", "k4", "fattree_k4"),
         ("DQN", "DQN", "fattree_k6", "fattree_k6"),
         ("PPO", "PPO", "nsfnet", "nsfnet"),
-        ("PPO", "PPO", "abilene", "abilene"),
+        ("PPO", "PPO", "wan", "nsfnet"),
         ("PPO", "PPO", None, None),
     ],
 )
@@ -521,7 +521,7 @@ def test_train_start_accepts_valid_requests_with_mocked_worker(
     if expected_topo is not None:
         assert captured["topology_type"] == expected_topo
     else:
-        assert captured["topology_type"] in {"fattree_k4", "fattree_k6", "nsfnet", "abilene"}
+        assert captured["topology_type"] in {"fattree_k4", "fattree_k6", "nsfnet"}
 
 
 def test_live_training_manager_validates_and_confines_model_path(

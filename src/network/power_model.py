@@ -15,9 +15,11 @@ Three distinct, mutually exclusive mechanisms are modelled:
 Units: power in W, energy in J (= W * s), reporting in kWh (= J / 3.6e6).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, Optional, Tuple
+
+from src.config import get_config_section
 
 from src.metrics import (
     DEFAULT_CARBON_INTENSITY_G_PER_KWH,
@@ -36,25 +38,29 @@ class PortState(str, Enum):
     OFF = "off"         # port administratively down / peer asleep / failed link
 
 
+def _pwr(key: str):
+    return get_config_section("power_model")[key]
+
+
 @dataclass
 class SwitchPowerProfile:
-    """Hardware energy profile for a network switch (simulation assumptions)."""
-    model_name: str = "Enterprise-Core-Switch"
-    chassis_base_power_w: float = 140.0   # Active idle power (chassis, fans, CPU)
-    switch_sleep_power_w: float = 8.0     # Deep sleep / standby power (whole chassis)
-    port_active_power_w: float = 12.0     # Power per fully active link port
-    port_lpi_power_w: float = 1.0         # Power per port in EEE Low Power Idle
-    port_off_power_w: float = 0.0         # Power per administratively-down port
-    eee_min_active_fraction: float = 0.05  # LPI refresh/wake overhead: min fraction of time in active
-    lpi_util_threshold: float = 0.0       # utilization <= threshold => port is in pure LPI
-    # Transition costs (energy spent while changing state)
-    wakeup_energy_penalty_j: float = 3000.0  # switch sleep -> active (boot / link training), ~140 W * ~20 s
-    port_wakeup_energy_j: float = 2.0        # admin-down -> up of a single port (link training)
-    wakeup_latency_s: float = 20.0           # physical time before a woken switch stabilizes
-    wakeup_sync_delay_ms: float = 0.85       # transient ASIC/table sync delay while switch is waking up
-    wakeup_capacity_factor: float = 0.85     # effective forwarding capacity ratio during wake-up window
-    # Carbon emission parameters (Türkiye / EU grid average ~420 g CO2 / kWh)
-    base_carbon_intensity_g_per_kwh: float = 420.0
+    """Hardware energy profile for a network switch (loaded dynamically from config.json)."""
+    model_name: str = field(default_factory=lambda: str(_pwr("model_name")))
+    chassis_base_power_w: float = field(default_factory=lambda: float(_pwr("chassis_base_power_w")))
+    switch_sleep_power_w: float = field(default_factory=lambda: float(_pwr("switch_sleep_power_w")))
+    port_active_power_w: float = field(default_factory=lambda: float(_pwr("port_active_power_w")))
+    port_lpi_power_w: float = field(default_factory=lambda: float(_pwr("port_lpi_power_w")))
+    port_off_power_w: float = field(default_factory=lambda: float(_pwr("port_off_power_w")))
+    eee_min_active_fraction: float = field(default_factory=lambda: float(_pwr("eee_min_active_fraction")))
+    lpi_util_threshold: float = field(default_factory=lambda: float(_pwr("lpi_util_threshold")))
+    # Transition costs (Fast-Wake Low-Power Standby: chassis stays at 8W Suspend-to-RAM, not cold power-off)
+    wakeup_energy_penalty_j: float = field(default_factory=lambda: float(_pwr("wakeup_energy_penalty_j")))
+    port_wakeup_energy_j: float = field(default_factory=lambda: float(_pwr("port_wakeup_energy_j")))
+    wakeup_latency_s: float = field(default_factory=lambda: float(_pwr("wakeup_latency_s")))
+    wakeup_sync_delay_ms: float = field(default_factory=lambda: float(_pwr("wakeup_sync_delay_ms")))
+    wakeup_capacity_factor: float = field(default_factory=lambda: float(_pwr("wakeup_capacity_factor")))
+    # Carbon emission parameters
+    base_carbon_intensity_g_per_kwh: float = field(default_factory=lambda: float(_pwr("base_carbon_intensity_g_per_kwh")))
 
 
 class NetworkPowerModel:

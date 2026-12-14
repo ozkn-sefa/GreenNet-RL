@@ -1,29 +1,25 @@
 """
-Hybrid Datacenter RL Training, Validation Checkpoint Selection, Unseen Test Benchmark,
-and PolicyBridge Compatibility Pipeline (Step 2).
+Hybrid Datacenter RL Training, Validation Selection, Leakage-Free Test Benchmark,
+and Bounded Smoke Pipeline (Package B2).
 
 Guarantees:
-  - Leakage-free chronological ``train`` / ``val`` / ``test`` splits with embargo gaps
-    and mutually exclusive seed ranges (``train: [0, 50_000)``, ``val: [60_000, 70_000)``,
-    ``test: [70_000, 80_000)``).
+  - Dynamic configuration loaded from root ``config.json`` (``agents``, ``splits``,
+    ``environment``, ``safety``) while supporting explicit overrides.
+  - Zero external downloads required: defaults to built-in published empirical CDFs
+    (``DCTCP``, ``VL2``, ``FB_Hadoop``) and deterministic Alibaba-style cluster
+    temporal envelopes, while also supporting optional local trace directories.
+  - Strict chronological ``train`` / ``val`` / ``test`` split isolation with embargo
+    gaps and mutually exclusive seed ranges.
   - Verified multi-file checkpoint bundles via :func:`save_sb3_bundle`,
-    :func:`promote_bundle`, and :func:`verify_bundle` (with VecNormalize for PPO and
-    verified replay buffer for DQN).
-  - Fair side-by-side evaluation on the unseen ``test`` split comparing:
-      1. OSPF / ECMP (All Active)
-      2. Static Diurnal Heuristic
-      3. Load-Threshold Reactive
-      4. RL (Raw, no SafeFilter)
-      5. RL + SafeFilter
-  - Pure-Python :class:`PolicyBridge` compatibility verification (zero Mininet/Ryu
-    runtime dependency).
+    :func:`promote_bundle`, and :func:`verify_bundle` (``VecNormalize`` for PPO,
+    replay buffer for DQN).
+  - Pure-Python :class:`PolicyBridge` verification without external simulators.
 """
 
 from __future__ import annotations
 
 import datetime as _dt
 import json
-import math
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -48,12 +44,14 @@ from src.agents.checkpoint_bundle import (
     verify_bundle,
 )
 from src.agents.rl_agent import GreenDCNFeaturesExtractor, GreenRLAgent
+from src.config import get_config_section
 from src.data.dc_traffic_loader import (
     ClusterTemporalTrace,
     EmpiricalFlowCDF,
-    SEED_RANGES,
     TemporalTraceSplit,
     derive_split_seed,
+    get_seed_ranges,
+    get_split_defaults,
     load_cluster_temporal_trace,
     resolve_empirical_cdf,
     split_temporal_trace,
@@ -63,9 +61,6 @@ from src.env.green_network_env import GreenNetworkEnv
 from src.metrics import EpisodeMetricsAccumulator
 from src.sdn.policy_bridge import PolicyBridge, TelemetryCollector
 
-
-DEFAULT_EMPIRICAL_ROOT = Path(r"C:\Users\merte\Downloads\empirical-traffic-gen-master")
-DEFAULT_CLUSTER_ROOT = Path(r"C:\Users\merte\Downloads\clusterdata-master")
 
 TRAINING_PROFILES: Tuple[str, ...] = (
     "hybrid_dc",
@@ -114,34 +109,34 @@ def build_split_regimes(
 
 
 def load_hybrid_dc_splits(
-    empirical_root: Optional[Union[str, Path]] = DEFAULT_EMPIRICAL_ROOT,
-    cluster_root: Optional[Union[str, Path]] = DEFAULT_CLUSTER_ROOT,
-    trace_kind: str = "pai_jobs",
+    empirical_root: Optional[Union[str, Path]] = None,
+    cluster_root: Optional[Union[str, Path]] = None,
+    trace_kind: str = "alibaba_envelope",
     cdf_profile: str = "dctcp_web_search",
     bucket_seconds: Optional[int] = None,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
-    embargo_steps: int = 4,
-    allow_cdf_fallback: bool = False,
+    train_ratio: Optional[float] = None,
+    val_ratio: Optional[float] = None,
+    embargo_steps: Optional[int] = None,
+    allow_cdf_fallback: bool = True,
 ) -> Tuple[EmpiricalFlowCDF, ClusterTemporalTrace, Dict[str, TemporalTraceSplit]]:
-    """Loads validated empirical CDF and chronological cluster splits with strict embargo gaps."""
+    """Loads empirical CDF and config-driven chronological cluster splits with embargo gaps."""
+    split_cfg = get_split_defaults()
     cdf = resolve_empirical_cdf(
         cdf_profile,
         root_dir=empirical_root,
         allow_fallback=allow_cdf_fallback,
     )
-    if cluster_root is None:
-        raise ValueError("cluster_root must be provided to load a real cluster temporal trace.")
     trace = load_cluster_temporal_trace(
-        cluster_root,
+        root_dir=cluster_root,
         trace_kind=trace_kind,
         bucket_seconds=bucket_seconds,
+        allow_builtin_fallback=(cluster_root is None),
     )
     splits = split_temporal_trace(
         trace,
-        train_ratio=train_ratio,
-        val_ratio=val_ratio,
-        embargo_steps=embargo_steps,
+        train_ratio=split_cfg["train_ratio"] if train_ratio is None else train_ratio,
+        val_ratio=split_cfg["val_ratio"] if val_ratio is None else val_ratio,
+        embargo_steps=split_cfg["embargo_steps"] if embargo_steps is None else embargo_steps,
     )
     return cdf, trace, splits
 
@@ -149,8 +144,7 @@ def load_hybrid_dc_splits(
 class HybridProfileRandomizerWrapper(gym.Wrapper):
     """Randomizes empirical profile, intensity, and burst flags across training episodes.
 
-    Uses an isolated local RNG so global NumPy/Python RNG state is never mutated and every
-    episode seed stays strictly inside the ``train`` seed range ``[0, 50_000)``.
+    Uses an isolated local RNG and enforces ``train`` seed bounds from ``config.json``.
     """
 
     def __init__(
@@ -176,7 +170,7 @@ class HybridProfileRandomizerWrapper(gym.Wrapper):
             opts["burst"] = bool(self._rng.random() < 0.18)
 
         if seed is None:
-            lo, hi = SEED_RANGES["train"]
+            lo, hi = get_seed_ranges()["train"]
             ep_seed = int(self._rng.integers(lo, hi))
         else:
             ep_seed = validate_seed_for_split(int(seed), "train")
@@ -198,31 +192,37 @@ def evaluate_policy_on_regime(
     regime: Mapping[str, Any],
     temporal_split: TemporalTraceSplit,
     empirical_cdf: EmpiricalFlowCDF,
-    topology_type: str = "fattree_k4",
-    k: int = 4,
+    topology_type: Optional[str] = None,
+    k: Optional[int] = None,
     use_safety_filter: bool = False,
-    safety_headroom: float = 1.25,
+    safety_headroom: Optional[float] = None,
     empirical_root: Optional[Union[str, Path]] = None,
     baseline_energy_kwh: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Evaluates a single policy on one fixed split regime using the unified metrics engine."""
+    env_cfg = get_config_section("environment")
+    saf_cfg = get_config_section("safety")
+    topo = str(env_cfg["default_topology"]) if topology_type is None else str(topology_type)
+    k_val = int(env_cfg["default_k"]) if k is None else int(k)
+    headroom = float(saf_cfg["safety_headroom"]) if safety_headroom is None else float(safety_headroom)
+
     split_name = str(regime["split"])
     seed = validate_seed_for_split(int(regime["seed"]), split_name)
     steps = int(regime["steps"])
 
     env = GreenNetworkEnv(
-        topology_type=topology_type,
-        k=k,
+        topology_type=topo,
+        k=k_val,
         max_steps_per_episode=steps + 5,
         training_mode=False,
         traffic_source="hybrid_dc",
-        real_traffic_split=split_name,
+        traffic_split=split_name,
         hybrid_temporal_split=temporal_split,
         hybrid_empirical_cdf=empirical_cdf,
         hybrid_profile=str(regime["profile"]),
         hybrid_empirical_root=str(empirical_root) if empirical_root is not None else None,
         use_safety_filter=bool(use_safety_filter),
-        safety_headroom=float(safety_headroom),
+        safety_headroom=headroom,
     )
 
     obs, _ = env.reset(
@@ -242,14 +242,12 @@ def evaluate_policy_on_regime(
     )
 
     overrides = 0
-    raw_actions: List[int] = []
     applied_actions: List[int] = []
     max_utils: List[float] = []
     step_savings: List[float] = []
 
     for _ in range(steps):
         requested = _extract_action(agent, obs, deterministic=True)
-        raw_actions.append(requested)
         obs, reward, terminated, truncated, info = env.step(requested)
 
         applied = int(env.current_action)
@@ -349,12 +347,7 @@ def aggregate_regime_metrics(regime_results: Sequence[Mapping[str, Any]]) -> Dic
 
 
 def _selection_score(val_raw: Mapping[str, Any], val_safe: Mapping[str, Any]) -> Tuple[int, float]:
-    """Ranks validation checkpoints strictly on validation split metrics (no test data).
-
-    Returns ``(qos_tier, score)`` where ``qos_tier=1`` indicates the SafeFilter policy meets
-    strict SLA (<= 5%) and packet loss (<= 1.5%) gates, and ``score`` rewards high validation
-    reward + energy savings while penalizing raw SLA violations and excessive overrides.
-    """
+    """Ranks validation checkpoints strictly on validation split metrics."""
     safe_sla = float(val_safe["sla_violation_rate_percent"])
     safe_loss = float(val_safe["packet_loss_percent"])
     qos_tier = 1 if (safe_sla <= 5.0 and safe_loss <= 1.5) else 0
@@ -436,13 +429,12 @@ class _HybridValidationCallback(BaseCallback):
         )
         self.saved_candidates.append(ckpt_path)
 
-        # Load via GreenRLAgent (strict bundle verification + frozen normalization)
         eval_env = GreenNetworkEnv(
             topology_type=self.topology_type,
             k=self.k,
             training_mode=False,
             traffic_source="hybrid_dc",
-            real_traffic_split="val",
+            traffic_split="val",
             hybrid_temporal_split=self.val_split,
             hybrid_empirical_cdf=self.empirical_cdf,
         )
@@ -516,24 +508,38 @@ def train_hybrid_dc_agent(
     eval_freq: int = 5_000,
     episode_steps: int = 80,
     eval_steps: int = 60,
-    topology_type: str = "fattree_k4",
-    k: int = 4,
+    topology_type: Optional[str] = None,
+    k: Optional[int] = None,
     train_seed: int = 42,
-    gamma: float = 0.98,
-    learning_rate: float = 3e-4,
+    gamma: Optional[float] = None,
+    learning_rate: Optional[float] = None,
     device: str = "cpu",
     empirical_root: Optional[Union[str, Path]] = None,
     cleanup_candidates: bool = True,
 ) -> Dict[str, Any]:
     """Trains a fresh PPO or DQN agent strictly on ``train`` split with ``val`` selection.
 
-    Persists the winning validated bundle via :func:`promote_bundle` and re-verifies it
-    with :func:`verify_bundle(..., require_metadata=True)`.
+    Reads default hyperparameters dynamically from ``config.json`` and persists the
+    winning validated bundle via :func:`promote_bundle` and :func:`verify_bundle`.
     """
     algo_name = str(algo).strip().upper()
     if algo_name not in {"PPO", "DQN"}:
         raise ValueError(f"Unsupported algorithm '{algo}'. Expected 'PPO' or 'DQN'.")
     validate_seed_for_split(int(train_seed), "train")
+
+    env_cfg = get_config_section("environment")
+    agents_cfg = get_config_section("agents")
+    algo_cfg = agents_cfg[algo_name.lower()]
+    seed_ranges = get_seed_ranges()
+
+    topo = str(env_cfg["default_topology"]) if topology_type is None else str(topology_type)
+    k_val = int(env_cfg["default_k"]) if k is None else int(k)
+    gamma_val = float(agents_cfg["gamma"]) if gamma is None else float(gamma)
+    lr_val = (
+        float(algo_cfg.get("learning_rate", agents_cfg["learning_rate"]))
+        if learning_rate is None
+        else float(learning_rate)
+    )
 
     train_split = splits["train"]
     val_split = splits["val"]
@@ -545,11 +551,10 @@ def train_hybrid_dc_agent(
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     candidate_dir = out_root / f"_candidates_{algo_name.lower()}"
-    final_bundle_path = out_root / f"{algo_name.lower()}_hybrid_dc_{topology_type}.zip"
+    final_bundle_path = out_root / f"{algo_name.lower()}_hybrid_dc_{topo}.zip"
 
-    # Compute OSPF baseline energy on validation split for truthful validation savings
     val_regimes = build_split_regimes("val", val_split, eval_steps=eval_steps)
-    ref_env = GreenNetworkEnv(topology_type=topology_type, k=k)
+    ref_env = GreenNetworkEnv(topology_type=topo, k=k_val)
     ospf_agent = OSPFBaselineAgent(env=ref_env)
     ospf_val_energies: Dict[str, float] = {}
     for reg in val_regimes:
@@ -558,8 +563,8 @@ def train_hybrid_dc_agent(
             regime=reg,
             temporal_split=val_split,
             empirical_cdf=empirical_cdf,
-            topology_type=topology_type,
-            k=k,
+            topology_type=topo,
+            k=k_val,
             use_safety_filter=False,
             empirical_root=empirical_root,
         )
@@ -567,12 +572,12 @@ def train_hybrid_dc_agent(
 
     def _make_train_env() -> gym.Env:
         base = GreenNetworkEnv(
-            topology_type=topology_type,
-            k=k,
+            topology_type=topo,
+            k=k_val,
             max_steps_per_episode=episode_steps,
             training_mode=True,
             traffic_source="hybrid_dc",
-            real_traffic_split="train",
+            traffic_split="train",
             hybrid_temporal_split=train_split,
             hybrid_empirical_cdf=empirical_cdf,
             hybrid_profile="hybrid_dc",
@@ -591,52 +596,52 @@ def train_hybrid_dc_agent(
             norm_obs=False,
             norm_reward=True,
             clip_reward=float("inf"),
-            gamma=gamma,
+            gamma=gamma_val,
         )
 
     num_cores = len(ref_env.core_switches)
-    policy_kwargs: Dict[str, Any] = dict(net_arch=dict(pi=[128, 128], vf=[128, 128])) if algo_name == "PPO" else dict(net_arch=[128, 128])
+    policy_kwargs: Dict[str, Any] = dict(net_arch=algo_cfg["net_arch"])
     if num_cores == 9:
         policy_kwargs["features_extractor_class"] = GreenDCNFeaturesExtractor
         policy_kwargs["features_extractor_kwargs"] = dict(num_cores=9)
 
     t0 = time.perf_counter()
     if algo_name == "PPO":
-        n_steps = min(512, max(64, int(total_timesteps)))
-        batch_size = min(128, n_steps)
+        n_steps = min(int(algo_cfg["n_steps"]), max(64, int(total_timesteps)))
+        batch_size = min(int(algo_cfg["batch_size"]), n_steps)
         model: Any = PPO(
             policy="MlpPolicy",
             env=vec_env,
-            learning_rate=learning_rate,
+            learning_rate=lr_val,
             n_steps=n_steps,
             batch_size=batch_size,
-            n_epochs=10,
-            gamma=gamma,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.015,
+            n_epochs=int(algo_cfg["n_epochs"]),
+            gamma=gamma_val,
+            gae_lambda=float(algo_cfg["gae_lambda"]),
+            clip_range=float(algo_cfg["clip_range"]),
+            ent_coef=float(algo_cfg["ent_coef"]),
             policy_kwargs=policy_kwargs,
             verbose=0,
             seed=int(train_seed),
             device=device,
         )
     else:
-        learning_starts = min(1000, max(64, int(total_timesteps) // 10))
+        learning_starts = min(int(algo_cfg["learning_starts"]), max(64, int(total_timesteps) // 4))
         model = DQN(
             policy="MlpPolicy",
             env=vec_env,
-            learning_rate=learning_rate,
-            buffer_size=min(25_000, max(2_000, int(total_timesteps))),
+            learning_rate=lr_val,
+            buffer_size=min(int(algo_cfg["buffer_size"]), max(2_000, int(total_timesteps))),
             learning_starts=learning_starts,
-            batch_size=64,
-            tau=1.0,
-            gamma=gamma,
-            train_freq=4,
-            gradient_steps=1,
-            target_update_interval=250,
-            exploration_fraction=0.35,
-            exploration_initial_eps=1.0,
-            exploration_final_eps=0.05,
+            batch_size=int(algo_cfg["batch_size"]),
+            tau=float(algo_cfg["tau"]),
+            gamma=gamma_val,
+            train_freq=int(algo_cfg["train_freq"]),
+            gradient_steps=int(algo_cfg["gradient_steps"]),
+            target_update_interval=int(algo_cfg["target_update_interval"]),
+            exploration_fraction=float(algo_cfg["exploration_fraction"]),
+            exploration_initial_eps=float(algo_cfg["exploration_initial_eps"]),
+            exploration_final_eps=float(algo_cfg["exploration_final_eps"]),
             policy_kwargs=policy_kwargs,
             verbose=0,
             seed=int(train_seed),
@@ -651,8 +656,8 @@ def train_hybrid_dc_agent(
         val_regimes=val_regimes,
         empirical_cdf=empirical_cdf,
         empirical_root=Path(empirical_root) if empirical_root is not None else None,
-        topology_type=topology_type,
-        k=k,
+        topology_type=topo,
+        k=k_val,
         save_replay_buffer=(algo_name == "DQN"),
         ospf_val_energies=ospf_val_energies,
         verbose=0,
@@ -681,15 +686,17 @@ def train_hybrid_dc_agent(
 
     return {
         "algo": algo_name,
-        "topology_type": topology_type,
+        "topology_type": topo,
         "device": str(model.device),
+        "gamma": gamma_val,
+        "learning_rate": lr_val,
         "requested_timesteps": int(total_timesteps),
         "actual_timesteps": int(final_steps),
         "selected_checkpoint_step": int(callback.best_step),
         "training_wall_seconds": round(float(elapsed_s), 2),
         "train_seed": int(train_seed),
-        "train_seed_range": list(SEED_RANGES["train"]),
-        "val_seed_range": list(SEED_RANGES["val"]),
+        "train_seed_range": list(seed_ranges["train"]),
+        "val_seed_range": list(seed_ranges["val"]),
         "bundle_path": str(final_bundle_path),
         "bundle_id": str(verified_meta["bundle"]["bundle_id"]),
         "bundle_components": sorted(verified_meta["bundle"]["components"].keys()),
@@ -706,23 +713,27 @@ def benchmark_hybrid_dc_test_split(
     rl_bundles: Mapping[str, Union[str, Path]],
     test_split: TemporalTraceSplit,
     empirical_cdf: EmpiricalFlowCDF,
-    topology_type: str = "fattree_k4",
-    k: int = 4,
+    topology_type: Optional[str] = None,
+    k: Optional[int] = None,
     eval_steps: int = 60,
     empirical_root: Optional[Union[str, Path]] = None,
-    safety_headroom: float = 1.25,
+    safety_headroom: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Benchmarks OSPF, Static Heuristic, Threshold, RL (Raw), and RL + SafeFilter on unseen ``test`` split."""
     if test_split.split_name != "test":
         raise ValueError(f"Expected 'test' split for final benchmark, got '{test_split.split_name}'.")
 
+    env_cfg = get_config_section("environment")
+    topo = str(env_cfg["default_topology"]) if topology_type is None else str(topology_type)
+    k_val = int(env_cfg["default_k"]) if k is None else int(k)
+
     test_regimes = build_split_regimes("test", test_split, eval_steps=eval_steps)
     ref_env = GreenNetworkEnv(
-        topology_type=topology_type,
-        k=k,
+        topology_type=topo,
+        k=k_val,
         training_mode=False,
         traffic_source="hybrid_dc",
-        real_traffic_split="test",
+        traffic_split="test",
         hybrid_temporal_split=test_split,
         hybrid_empirical_cdf=empirical_cdf,
     )
@@ -761,8 +772,8 @@ def benchmark_hybrid_dc_test_split(
                 regime=reg,
                 temporal_split=test_split,
                 empirical_cdf=empirical_cdf,
-                topology_type=topology_type,
-                k=k,
+                topology_type=topo,
+                k=k_val,
                 use_safety_filter=use_sf,
                 safety_headroom=safety_headroom,
                 empirical_root=empirical_root,
@@ -787,7 +798,7 @@ def benchmark_hybrid_dc_test_split(
 
     return {
         "split": "test",
-        "test_seed_range": list(SEED_RANGES["test"]),
+        "test_seed_range": list(get_seed_ranges()["test"]),
         "test_window_global_indices": [int(test_split.global_start_idx), int(test_split.global_end_idx)],
         "regimes": test_regimes,
         "policies": results_by_policy,
@@ -798,13 +809,17 @@ def verify_policy_bridge_compatibility(
     bundle_path: Union[str, Path],
     *,
     algo: str = "PPO",
-    topology_type: str = "fattree_k4",
-    k: int = 4,
+    topology_type: Optional[str] = None,
+    k: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Verifies that a trained bundle executes cleanly through ``PolicyBridge`` (pure Python, no Mininet)."""
+    """Verifies a trained bundle executes cleanly through pure-Python ``PolicyBridge``."""
+    env_cfg = get_config_section("environment")
+    topo = str(env_cfg["default_topology"]) if topology_type is None else str(topology_type)
+    k_val = int(env_cfg["default_k"]) if k is None else int(k)
+
     verified = verify_bundle(bundle_path, require_metadata=True)
     assert verified is not None
-    env = GreenNetworkEnv(topology_type=topology_type, k=k, training_mode=False)
+    env = GreenNetworkEnv(topology_type=topo, k=k_val, training_mode=False)
     agent = GreenRLAgent(
         env=env,
         algo=algo,
@@ -816,61 +831,92 @@ def verify_policy_bridge_compatibility(
     collector = TelemetryCollector(env.topology, link_capacity_mbps=100.0, env_capacity_mbps=env.link_capacity_mbps)
     bridge = PolicyBridge(env=env, agent=agent, collector=collector, min_dwell_s=0.0, dry_run=True)
 
-    # Seed two synthetic OpenFlow counter snapshots (dt = 10s) for realistic link telemetry
-    t0 = 1000.0
-    t1 = 1010.0
+    t0, t1, t2 = 1000.0, 1010.0, 1020.0
+    bytes_low = int(5.0 * 1e6 * 10.0 / 8.0)
+    bytes_hi = bytes_low + int(85.0 * 1e6 * 10.0 / 8.0)
     for sw, dpid in collector.dpid_map.items():
         ports = collector.port_map[sw]
         collector.ingest_port_stats(dpid, {p: (0, 0) for p in ports.values()}, now=t0)
-        # Light load (~5 Mbps per port)
-        bytes_10s = int(5.0 * 1e6 * 10.0 / 8.0)
-        collector.ingest_port_stats(dpid, {p: (bytes_10s, bytes_10s) for p in ports.values()}, now=t1)
+        collector.ingest_port_stats(dpid, {p: (bytes_low, bytes_low) for p in ports.values()}, now=t1)
 
-    decision_low = bridge.decide(now=t1 + 1.0)
-    plan_low = bridge.make_plan(decision_low.action)
+    dec_low = bridge.decide(now=t1 + 1.0)
+    plan_low = bridge.make_plan(dec_low.action)
     ok_low = bool(bridge.verify_plan(plan_low))
     bridge.commit(plan_low, now=t1 + 1.0)
 
-    # High load spike (~85 Mbps per port) -> bridge must scale up or remain reachable
-    t2 = 1020.0
-    bytes_hi = int(5.0 * 1e6 * 10.0 / 8.0) + int(85.0 * 1e6 * 10.0 / 8.0)
     for sw, dpid in collector.dpid_map.items():
         ports = collector.port_map[sw]
         collector.ingest_port_stats(dpid, {p: (bytes_hi, bytes_hi) for p in ports.values()}, now=t2)
 
-    decision_high = bridge.decide(now=t2 + 1.0)
-    plan_high = bridge.make_plan(decision_high.action)
-    ok_high = bool(bridge.verify_plan(plan_high))
-    bridge.commit(plan_high, now=t2 + 1.0)
+    dec_hi = bridge.decide(now=t2 + 1.0)
+    plan_hi = bridge.make_plan(dec_hi.action)
+    ok_hi = bool(bridge.verify_plan(plan_hi))
+    bridge.commit(plan_hi, now=t2 + 1.0)
 
     return {
         "algo": str(algo).upper(),
         "bundle_id": str(verified["bundle"]["bundle_id"]),
-        "low_load_decision": {
-            "requested": int(decision_low.requested),
-            "applied": int(decision_low.action),
-            "overridden": bool(decision_low.overridden),
-            "reason": str(decision_low.reason),
-            "active_cores": list(plan_low.active_cores),
-            "plan_verified": ok_low,
-        },
-        "high_load_decision": {
-            "requested": int(decision_high.requested),
-            "applied": int(decision_high.action),
-            "overridden": bool(decision_high.overridden),
-            "reason": str(decision_high.reason),
-            "active_cores": list(plan_high.active_cores),
-            "plan_verified": ok_high,
-        },
-        "all_plans_verified": bool(ok_low and ok_high),
+        "low_load_action": int(dec_low.action),
+        "high_load_action": int(dec_hi.action),
+        "all_plans_verified": bool(ok_low and ok_hi),
     }
 
 
-def save_json_report(payload: Mapping[str, Any], path: Union[str, Path]) -> Path:
-    """Writes a structured JSON report atomically with UTF-8 encoding."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    enriched = dict(payload)
-    enriched["generated_utc"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    target.write_text(json.dumps(enriched, indent=2, allow_nan=False), encoding="utf-8")
-    return target
+def run_hybrid_dc_smoke(
+    output_dir: Union[str, Path],
+    *,
+    timesteps: int = 256,
+    episode_steps: int = 20,
+    eval_steps: int = 10,
+    algos: Sequence[str] = ("PPO", "DQN"),
+) -> Dict[str, Any]:
+    """Runs a bounded, zero-external-download CPU smoke train + verified bundle + test benchmark."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    cdf, trace, splits = load_hybrid_dc_splits(
+        trace_kind="alibaba_envelope",
+        cdf_profile="dctcp_web_search",
+    )
+
+    training: Dict[str, Any] = {}
+    bundles: Dict[str, Path] = {}
+    bridge_checks: Dict[str, Any] = {}
+    for idx, algo in enumerate(algos):
+        summary = train_hybrid_dc_agent(
+            algo=algo,
+            splits=splits,
+            empirical_cdf=cdf,
+            output_dir=out_path,
+            total_timesteps=timesteps,
+            eval_freq=max(64, timesteps // 2),
+            episode_steps=episode_steps,
+            eval_steps=eval_steps,
+            train_seed=11 + idx * 11,
+        )
+        training[algo.upper()] = summary
+        bundles[algo.upper()] = Path(summary["bundle_path"])
+        bridge_checks[algo.upper()] = verify_policy_bridge_compatibility(
+            summary["bundle_path"],
+            algo=algo,
+        )
+
+    benchmark = benchmark_hybrid_dc_test_split(
+        rl_bundles=bundles,
+        test_split=splits["test"],
+        empirical_cdf=cdf,
+        eval_steps=eval_steps,
+    )
+    report = {
+        "generated_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "trace_kind": trace.trace_kind,
+        "cdf_name": cdf.name,
+        "split_lengths": {k_s: v_s.length for k_s, v_s in splits.items()},
+        "training": training,
+        "policy_bridge": bridge_checks,
+        "unseen_test_benchmark": benchmark,
+    }
+    (out_path / "hybrid_dc_smoke_report.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+    return report

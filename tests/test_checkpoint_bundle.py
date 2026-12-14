@@ -335,9 +335,9 @@ def test_live_training_manager_publishes_verified_bundles(tmp_path: Path):
         assert loaded.is_trained is True
 
 
-def test_full_abilene_resume_requires_verified_bundle_metadata(tmp_path: Path):
-    """Legacy metadata-less checkpoint_step_100.zip fails verify_bundle(require_metadata=True) used by Abilene resume."""
-    env = GreenNetworkEnv(topology_type="abilene", green_mode="link_level", traffic_source="synthetic", max_steps_per_episode=16)
+def test_resume_requires_verified_bundle_metadata(tmp_path: Path):
+    """Legacy metadata-less checkpoint_step_100.zip fails verify_bundle(require_metadata=True)."""
+    env = GreenNetworkEnv(topology_type="nsfnet", green_mode="link_level", traffic_source="synthetic", max_steps_per_episode=16)
     model = PPO("MlpPolicy", env, n_steps=16, batch_size=8, n_epochs=1, gamma=0.99, device="cpu", seed=1, verbose=0)
     legacy_ckpt = tmp_path / "checkpoint_step_100.zip"
     model.save(str(legacy_ckpt))
@@ -345,10 +345,10 @@ def test_full_abilene_resume_requires_verified_bundle_metadata(tmp_path: Path):
         verify_bundle(legacy_ckpt, require_metadata=True)
 
     # Saving via save_sb3_bundle produces a verified bundle accepted by strict resume verification.
-    meta = build_sb3_checkpoint_metadata(model, algo="PPO", policy_origin="pure_ppo", env=env, topology_type="abilene")
+    meta = build_sb3_checkpoint_metadata(model, algo="PPO", policy_origin="pure_ppo", env=env, topology_type="nsfnet")
     verified_ckpt = tmp_path / "checkpoint_step_200.zip"
     save_sb3_bundle(model, verified_ckpt, meta)
     loaded_meta = verify_bundle(verified_ckpt, require_metadata=True)
     assert loaded_meta is not None
-    assert loaded_meta["topology_type"] == "abilene"
+    assert loaded_meta["topology_type"] == "nsfnet"
     assert loaded_meta["green_mode"] == "link_level"

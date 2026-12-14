@@ -18,10 +18,8 @@ from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent
 from src.agents.evaluate import evaluate_agent
 from src.agents.live_trainer import LiveHeadToHeadArena
 from src.agents.rl_agent import GreenRLAgent
-from src.data.abilene_loader import AbileneDataLoader
 from src.env.green_network_env import GreenNetworkEnv
 from src.metrics import (
-    ABILENE_REAL_STEP_DURATION_S,
     DEFAULT_CARBON_INTENSITY_KG_PER_KWH,
     EpisodeMetricsAccumulator,
     JOULES_PER_KWH,
@@ -39,7 +37,6 @@ from src.metrics import (
 )
 from src.network.power_model import NetworkPowerModel
 from src.network.traffic import FlowDemand
-from tests.test_abilene_integrity import _write_sndlib_matrix
 
 
 # ---------------------------------------------------------------------------
@@ -73,32 +70,8 @@ def test_transition_energy_accounting_without_double_counting():
     )
 
 
-def test_sampling_duration_propagation_real_vs_synthetic_vs_custom(tmp_path: Path):
-    """C (MET-01). Real Abilene defaults to 300 s, synthetic to 720 s, and energy scales with duration_s."""
-    # Real Abilene miniature fixture -> 300 s sampling interval
-    raw_dir = tmp_path / "raw"
-    proc_dir = tmp_path / "proc"
-    raw_dir.mkdir()
-    t0 = datetime(2004, 3, 1, 0, 0)
-    for i in range(10):
-        _write_sndlib_matrix(raw_dir, t0 + timedelta(minutes=5 * i), base_demand_mbps=20.0 + i)
-    loader = AbileneDataLoader(raw_dir=str(raw_dir), processed_dir=str(proc_dir))
-
-    env_real = GreenNetworkEnv(
-        topology_type="abilene",
-        green_mode="link_level",
-        traffic_source="real",
-        real_traffic_loader=loader,
-        real_traffic_split="train",
-        max_steps_per_episode=3,
-    )
-    assert env_real.step_duration_s == pytest.approx(ABILENE_REAL_STEP_DURATION_S)
-    env_real.reset()
-    _, _, _, _, info_real = env_real.step(7)
-    assert info_real["step_duration_s"] == pytest.approx(300.0)
-    assert info_real["step_energy_kwh"] == pytest.approx(info_real["total_power_w"] * 300.0 / 3_600_000.0)
-
-    # Synthetic defaults to 720 s; explicit 360 s yields half the steady-state energy for identical seed/action.
+def test_sampling_duration_propagation_synthetic_vs_custom():
+    """C (MET-01). Synthetic defaults to 720 s and energy scales proportionally with explicit step_duration_s."""
     env_720 = GreenNetworkEnv(topology_type="fattree_k4", max_steps_per_episode=5)
     env_360 = GreenNetworkEnv(topology_type="fattree_k4", max_steps_per_episode=5, step_duration_s=360.0)
     assert env_720.step_duration_s == pytest.approx(SYNTHETIC_DEFAULT_STEP_DURATION_S)
@@ -438,36 +411,14 @@ def test_fractional_traffic_conservation_across_multiple_steps():
     assert summary["dropped_traffic_mbit"] > 0.0
 
 
-def test_real_traffic_rejects_incompatible_explicit_step_duration(tmp_path: Path):
-    """REV04-C4. Real 5-minute Abilene traffic rejects incompatible explicit step_duration_s."""
-    raw_dir = tmp_path / "raw_dur"
-    proc_dir = tmp_path / "proc_dur"
-    raw_dir.mkdir()
-    t0 = datetime(2004, 3, 1, 0, 0)
-    for i in range(10):
-        _write_sndlib_matrix(raw_dir, t0 + timedelta(minutes=5 * i), base_demand_mbps=20.0 + i)
-    loader = AbileneDataLoader(raw_dir=str(raw_dir), processed_dir=str(proc_dir))
-
-    with pytest.raises(ValueError, match="does not match real traffic sampling interval"):
-        GreenNetworkEnv(
-            topology_type="abilene",
-            traffic_source="real",
-            real_traffic_loader=loader,
-            real_traffic_split="train",
-            max_steps_per_episode=3,
-            step_duration_s=720.0,
-        )
-
+def test_invalid_explicit_step_duration_rejected():
+    """REV04-C4. Non-positive or non-finite step_duration_s is rejected; valid custom duration is accepted."""
     for bad_dt in (0.0, -60.0, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             GreenNetworkEnv(topology_type="fattree_k4", step_duration_s=bad_dt)
 
-    # Matching explicit 300 s is accepted for real traffic.
     env_ok = GreenNetworkEnv(
-        topology_type="abilene",
-        traffic_source="real",
-        real_traffic_loader=loader,
-        real_traffic_split="train",
+        topology_type="fattree_k4",
         max_steps_per_episode=3,
         step_duration_s=300.0,
     )

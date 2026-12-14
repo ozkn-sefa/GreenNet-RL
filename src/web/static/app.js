@@ -332,7 +332,7 @@ function updateSimDashboard(data) {
             const isActive = activeCores.includes(c.id);
             const isWaking = wakingCores.includes(c.id);
             const label = c.id.replace("c_", "C") + (isWaking ? "⏳" : "");
-            return `<span class="core-pill ${isActive ? 'active' : 'sleep'}" title="${c.id} - ${isWaking ? 'Uyanıyor (20sn Sync)' : (isActive ? 'Aktif' : 'Uyku Modu')}">${label}</span>`;
+            return `<span class="core-pill ${isActive ? 'active' : 'sleep'}" title="${c.id} - ${isWaking ? 'Uyanıyor (2.5sn Hızlı Uyanma)' : (isActive ? 'Aktif' : 'Düşük Güç Modu (8W)')}">${label}</span>`;
         }).join("");
     }
 
@@ -828,8 +828,8 @@ if (canvas) {
                               (found.type === "aggregation" ? "Katman 2: Dağıtım (Agg)" :
                               (found.type === "edge" ? "Katman 1: Kenar (ToR)" : "Katman 0: Sunucu (Host)"));
 
-            const stateStr = found.is_waking ? "⏳ Uyanıyor (20sn Boot & Sync)" :
-                             (found.is_active ? "● Aktif (Çalışıyor)" : "🌙 Uyku Modu (Sleep)");
+            const stateStr = found.is_waking ? "⏳ Uyanıyor (2.5sn Hızlı Uyanma)" :
+                             (found.is_active ? "● Aktif (Çalışıyor)" : "🌙 Düşük Güç Modu (8W Standby)");
             const stateCol = found.is_waking ? "#fbbf24" : (found.is_active ? "#34d399" : "#f59e0b");
 
             tooltip.innerHTML = `
