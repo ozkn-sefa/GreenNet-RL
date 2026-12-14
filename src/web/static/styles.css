@@ -52,11 +52,12 @@ body.theme-dark {
 
 /* ================= 1. ÜST NAVİGASYON BARI ================= */
 .top-nav {
-    height: 64px;
+    min-height: 68px;
+    height: auto;
     background: rgba(10, 15, 29, 0.88);
     backdrop-filter: blur(16px);
     border-bottom: 1px solid var(--border-subtle);
-    padding: 0 1.5rem;
+    padding: 8px 1.5rem;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -92,20 +93,26 @@ body.theme-dark {
 .brand-titles {
     display: flex;
     flex-direction: column;
+    gap: 2px;
+    line-height: 1.25;
+    padding: 2px 0;
 }
 
 .brand-name {
     font-size: 1.05rem;
     font-weight: 700;
     letter-spacing: -0.02em;
+    line-height: 1.2;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 0.5rem;
 }
 
 .tag-accent {
     font-size: 0.68rem;
     font-weight: 700;
+    line-height: 1.2;
     padding: 2px 7px;
     border-radius: 6px;
     background: rgba(16, 185, 129, 0.16);
@@ -113,6 +120,7 @@ body.theme-dark {
     border: 1px solid rgba(16, 185, 129, 0.4);
     letter-spacing: 0.04em;
     text-transform: uppercase;
+    white-space: nowrap;
 }
 
 .brand-sub {
@@ -544,10 +552,9 @@ body.theme-dark {
 .core-badges-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 3px;
-    margin-top: 3px;
-    max-height: 22px;
-    overflow: hidden;
+    gap: 4px;
+    margin-top: 4px;
+    align-items: center;
 }
 
 .core-pill {

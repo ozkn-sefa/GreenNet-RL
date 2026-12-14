@@ -7,7 +7,34 @@
 let wsSim = null;
 let currentMode = "RL";
 let burstActive = false;
-let activeTopologyType = "fattree_k6";
+let activeTopologyType = "fattree_k4";
+
+const TOPOLOGY_BRANDING = {
+    fattree_k4: {
+        badge: "K=4 VERİ MERKEZİ",
+        title: "Green DCN Optimizer - RL Destekli Yeşil Veri Merkezi (k=4)"
+    },
+    fattree_k6: {
+        badge: "K=6 VERİ MERKEZİ",
+        title: "Green DCN Optimizer - RL Destekli Yeşil Veri Merkezi (k=6)"
+    },
+    nsfnet: {
+        badge: "NSFNET OMURGA",
+        title: "Green DCN Optimizer - RL Destekli Yeşil Ağ (NSFNET Omurga)"
+    }
+};
+
+function updateTopologyBranding(topoName) {
+    const key = (topoName || activeTopologyType || "fattree_k4").toLowerCase();
+    const info = TOPOLOGY_BRANDING[key] || TOPOLOGY_BRANDING.fattree_k4;
+    const badgeEl = document.getElementById("brand-topo-badge");
+    if (badgeEl) badgeEl.textContent = info.badge;
+    document.title = info.title;
+    const selectEl = document.getElementById("select-topo");
+    if (selectEl && selectEl.value !== key && TOPOLOGY_BRANDING[key]) {
+        selectEl.value = key;
+    }
+}
 let isLinkLevelMode = false;
 let isAiDrawerOpen = false;
 
@@ -157,6 +184,7 @@ function formatArenaBattlePayload(battle) {
 
 function updateSimDashboard(data) {
     activeTopologyType = data.topology_type || activeTopologyType;
+    updateTopologyBranding(activeTopologyType);
     isLinkLevelMode = Boolean(data.is_link_level);
 
     const policyUi = formatPolicyIdentity(
@@ -869,10 +897,12 @@ function setMode(mode) {
 }
 
 function changeTopology(topoName) {
+    updateTopologyBranding(topoName);
     fetch(`/api/topology/${topoName}`, { method: 'POST' })
         .then(res => res.json())
         .then(data => {
-            activeTopologyType = topoName;
+            activeTopologyType = data.topology || topoName;
+            updateTopologyBranding(activeTopologyType);
             particles = [];
             scaledNodePositions = {};
             const rect = canvasContainer.getBoundingClientRect();
@@ -969,6 +999,11 @@ function toggleBurst() {
 
 // ================= 8. SAYFA BAŞLATMA =================
 window.addEventListener("DOMContentLoaded", () => {
+    const selectEl = document.getElementById("select-topo");
+    if (selectEl && selectEl.value) {
+        activeTopologyType = selectEl.value;
+    }
+    updateTopologyBranding(activeTopologyType);
     resizeCanvas();
     initSimSocket();
     requestAnimationFrame(renderTopology);

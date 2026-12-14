@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Green DCN Optimizer - RL Destekli Yeşil Veri Merkezi (k=6)</title>
+    <title>Green DCN Optimizer - RL Destekli Yeşil Veri Merkezi (k=4)</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -21,7 +21,7 @@
                 </div>
                 <div class="brand-titles">
                     <div class="brand-name">
-                        Green DCN <span class="tag-accent">k=6 Veri Merkezi</span>
+                        Green DCN <span class="tag-accent" id="brand-topo-badge">K=4 VERİ MERKEZİ</span>
                     </div>
                     <div class="brand-sub">RL Tabanlı Akıllı Enerji Tasarrufu & Yeşil Ağ Yönetimi</div>
                 </div>
@@ -39,9 +39,8 @@
             <div class="ctrl-group">
                 <span class="ctrl-label">Topoloji:</span>
                 <select id="select-topo" class="custom-select" onchange="changeTopology(this.value)">
-                    <option value="fattree_k6" selected>🏢 Fat-Tree k=6 (9 Omurga, 54 Sunucu - Standart DCN)</option>
-                    <option value="fattree_k4">🏢 Fat-Tree k=4 (4 Omurga, 16 Sunucu)</option>
-                    <option value="abilene">🌐 SNDlib Abilene WAN (12 Şehir PoP)</option>
+                    <option value="fattree_k4" selected>🏢 Fat-Tree k=4 (4 Omurga, 16 Sunucu)</option>
+                    <option value="fattree_k6">🏢 Fat-Tree k=6 (9 Omurga, 54 Sunucu - Standart DCN)</option>
                     <option value="nsfnet">🌐 NSFNET WAN (14 Router)</option>
                 </select>
             </div>

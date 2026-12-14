@@ -1,0 +1,56 @@
+{
+  "action_space_n": 8,
+  "algo": "PPO",
+  "bundle": {
+    "bundle_id": "59d3447cca2740b3af47ab496937fbc0",
+    "components": {
+      "model": {
+        "bytes": 574457,
+        "sha256": "6a678f79560ab0757ba64017197bcfd675e5cca85e4c5c3938b359880b75ccd6"
+      },
+      "vecnormalize": {
+        "bytes": 1981,
+        "sha256": "ef80665b481d10bb04a30b6f3708e4491a2cdad88e4125703c1324eec5138ed1"
+      }
+    },
+    "created_utc": "2026-12-14T10:53:38.437677+00:00",
+    "schema_version": 1
+  },
+  "gamma": 0.98,
+  "green_mode": "switch_sleep",
+  "has_replay_buffer": false,
+  "learning_rate": 0.0003,
+  "norm_obs": false,
+  "norm_reward": true,
+  "num_timesteps": 5000,
+  "observation_space_shape": [
+    42
+  ],
+  "policy_origin": "pure_ppo",
+  "promoted_from": {
+    "bundle_id": "69d8f1bc8b634165994a6263cdd83c2f",
+    "source": "ppo_hybrid_dc_nsfnet.zip"
+  },
+  "reward_cfg": {
+    "congestion": 1.0,
+    "delay": 1.0,
+    "energy": 1.0,
+    "loss": 1.0,
+    "override": 1.0,
+    "switching": 1.0,
+    "wakeup": 1.0,
+    "waste": 1.0
+  },
+  "reward_scale": 1.0,
+  "schema_version": 2,
+  "topology_type": "nsfnet",
+  "use_vec_normalize": true,
+  "vecnormalize_config": {
+    "clip_obs": 10.0,
+    "clip_reward": null,
+    "epsilon": 1e-08,
+    "gamma": 0.98,
+    "norm_obs": false,
+    "norm_reward": true
+  }
+}
