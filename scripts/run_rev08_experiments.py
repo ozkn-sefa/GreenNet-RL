@@ -312,6 +312,8 @@ def run_matched_evaluation(
             ospf_energy_kwh: Optional[float] = None
             step_runs: List[Tuple[str, Dict[str, Any]]] = []
             for name, ag, _ in agents:
+                if isinstance(ag, SafeAgent):
+                    ag.env = env
                 run = evaluate_episode_unified(
                     ag,
                     env,
