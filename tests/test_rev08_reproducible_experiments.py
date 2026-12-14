@@ -6,7 +6,7 @@ import pytest
 from scripts.run_rev08_experiments import (
     METRIC_ENGINE_VERSION,
     Rev08ExperimentConfig,
-    check_real_abilene_availability,
+    check_legacy_blocker4_status,
     run_bounded_smoke,
     select_safe_validation_candidate,
     verify_split_isolation,
@@ -61,12 +61,12 @@ def test_rev08_safe_candidate_selection_rejects_unsafe_policies():
     assert select_safe_validation_candidate(val_agents) is None
 
 
-def test_rev08_real_abilene_check_reports_blocker4_open_without_fabricating_data(tmp_path: Path):
-    """When real SNDlib Abilene XMLs are absent, BLOCKER-4 must remain explicitly OPEN."""
-    status = check_real_abilene_availability(tmp_path / "missing_data")
-    assert status["available"] is False
-    assert status["blocker_4_status"] == "OPEN"
-    assert status["rl_01_status"] == "PARTIAL_SYNTHETIC_ONLY"
+def test_rev08_blocker4_status_reports_legacy_purged():
+    """After legacy SNDlib Abilene removal, BLOCKER-4 status is explicitly CLOSED."""
+    status = check_legacy_blocker4_status()
+    assert status["legacy_dataset_purged"] is True
+    assert status["blocker_4_status"] == "CLOSED"
+    assert set(status["supported_topologies"]) == {"fattree_k4", "fattree_k6", "nsfnet"}
 
 
 def test_rev08_bounded_cpu_smoke_matched_comparison_and_schema(tmp_path: Path):

@@ -14,8 +14,8 @@ from src.network.power_model import NetworkPowerModel, SwitchPowerProfile, joule
 from src.network.traffic import TrafficGenerator, FlowDemand
 from src.env.routing_engine import FlowRoutingEngine, queue_delay_ms
 from src.env.reward_engine import GreenRewardEngine
+from src.config import get_config_section, load_config
 from src.metrics import (
-    ABILENE_REAL_STEP_DURATION_S,
     SYNTHETIC_DEFAULT_STEP_DURATION_S,
     energy_savings_percent as compute_energy_savings_percent,
     validate_duration_s,
@@ -25,12 +25,10 @@ from src.metrics import (
 
 # Training episodes draw traffic seeds from [0, TRAIN_SEED_LIMIT); evaluation scripts must use
 # seeds >= TRAIN_SEED_LIMIT so train/test traffic realizations never overlap.
-TRAIN_SEED_LIMIT = 50_000
+TRAIN_SEED_LIMIT: int = int(get_config_section("environment")["train_seed_limit"])
 
 DEFAULT_REWARD_CFG: Dict[str, float] = {
-    "energy": 1.0, "waste": 1.0, "delay": 1.0, "loss": 1.0,
-    "congestion": 1.0, "switching": 1.0, "wakeup": 1.0,
-    "override": 1.0,
+    str(k): float(v) for k, v in get_config_section("reward")["weights"].items()
 }
 
 
@@ -84,33 +82,61 @@ class GreenNetworkEnv(gym.Env):
 
     def __init__(
         self,
-        k: int = 4,
-        topology_type: str = "fattree_k4",
+        k: Optional[int] = None,
+        topology_type: Optional[str] = None,
         link_capacity_mbps: Optional[float] = None,
-        energy_weight: float = 2.5,
-        delay_weight: float = 1.0,
-        loss_weight: float = 5.0,
-        congestion_threshold: float = 0.85,
-        max_steps_per_episode: int = 150,
+        energy_weight: Optional[float] = None,
+        delay_weight: Optional[float] = None,
+        loss_weight: Optional[float] = None,
+        congestion_threshold: Optional[float] = None,
+        max_steps_per_episode: Optional[int] = None,
         training_mode: bool = False,
         step_duration_s: Optional[float] = None,
         sla_delay_ms: Optional[float] = None,
-        sla_loss_rate: float = 0.01,
+        sla_loss_rate: Optional[float] = None,
         reward_cfg: Optional[Dict[str, float]] = None,
         use_safety_filter: bool = False,
-        safe_util_limit: float = 0.85,
-        safety_headroom: float = 1.25,
-        reward_scale: float = 1.0,
+        safe_util_limit: Optional[float] = None,
+        safety_headroom: Optional[float] = None,
+        reward_scale: Optional[float] = None,
         traffic_source: str = "synthetic",
         real_traffic_loader: Optional[Any] = None,
         real_traffic_split: str = "train",
         real_traffic_loop: bool = False,
         green_mode: str = "switch_sleep",
-        min_dwell_steps: int = 3,
+        min_dwell_steps: Optional[int] = None,
         use_dynamic_headroom: bool = False,
-        override_penalty_weight: float = 0.0,
+        override_penalty_weight: Optional[float] = None,
     ):
         super().__init__()
+
+        cfg = load_config()
+        env_cfg = cfg["environment"]
+        rew_cfg = cfg["reward"]
+        saf_cfg = cfg["safety"]
+
+        k = int(env_cfg["default_k"]) if k is None else int(k)
+        topology_type = str(env_cfg["default_topology"]) if topology_type is None else str(topology_type)
+        energy_weight = float(rew_cfg["energy_weight"]) if energy_weight is None else float(energy_weight)
+        delay_weight = float(rew_cfg["delay_weight"]) if delay_weight is None else float(delay_weight)
+        loss_weight = float(rew_cfg["loss_weight"]) if loss_weight is None else float(loss_weight)
+        override_penalty_weight = (
+            float(rew_cfg["override_penalty_weight"])
+            if override_penalty_weight is None
+            else float(override_penalty_weight)
+        )
+        reward_scale = float(rew_cfg["reward_scale"]) if reward_scale is None else float(reward_scale)
+        congestion_threshold = (
+            float(env_cfg["congestion_threshold"])
+            if congestion_threshold is None
+            else float(congestion_threshold)
+        )
+        if max_steps_per_episode is None:
+            max_steps_per_episode = int(env_cfg["max_steps_per_episode"])
+        sla_loss_rate = float(env_cfg["sla_loss_rate"]) if sla_loss_rate is None else float(sla_loss_rate)
+        safe_util_limit = float(saf_cfg["safe_util_limit"]) if safe_util_limit is None else float(safe_util_limit)
+        safety_headroom = float(saf_cfg["safety_headroom"]) if safety_headroom is None else float(safety_headroom)
+        min_dwell_steps = int(env_cfg["min_dwell_steps"]) if min_dwell_steps is None else int(min_dwell_steps)
 
         self.reward_scale = float(reward_scale)  # uniform scaling of the step reward (value-function conditioning)
         if not np.isfinite(self.reward_scale) or self.reward_scale <= 0.0:
@@ -205,7 +231,7 @@ class GreenNetworkEnv(gym.Env):
         }
         if sla_delay_ms is None:
             if is_fat_tree:
-                sla_delay_ms = 3.5
+                sla_delay_ms = float(env_cfg["sla_delay_ms_fattree"])
             else:  # WAN: 1.5x mean shortest-path propagation + 2 ms queueing budget
                 hs = self.topology.hosts
                 lens = []
@@ -241,19 +267,17 @@ class GreenNetworkEnv(gym.Env):
         self.is_link_level = (self.green_mode == "link_level")
         self.sleeping_links: List[List[Tuple[str, str]]] = [[] for _ in range(8)]
 
-        if self.is_link_level and "abilene" in self.topology_type.lower():
-            # Dedicated Abilene Link/Port Energy Optimization
-            # All 12 router chassis stay ON for 100% host reachability.
-            # Actions 0..7 select strategic redundant link sleep combinations & EEE/LPI.
+        if self.is_link_level and "nsfnet" in self.topology_type.lower():
+            # Dedicated NSFNET Link/Port Energy Optimization (all 14 routers remain ON for 100% reachability)
             self.sleeping_links = [
-                [self._canon(('SNVAng', 'STTLng')), self._canon(('NYCMng', 'WASHng')), self._canon(('CHINng', 'IPLSng'))], # Act 0: 3 links sleep + EEE
-                [self._canon(('DNVRng', 'SNVAng')), self._canon(('ATLAng', 'CHINng'))],                                     # Act 1: 2 links sleep
-                [self._canon(('SNVAng', 'STTLng')), self._canon(('NYCMng', 'WASHng'))],                                     # Act 2: 2 links sleep
-                [self._canon(('NYCMng', 'WASHng'))],                                                                         # Act 3: 1 link sleep
-                [self._canon(('DNVRng', 'STTLng'))],                                                                         # Act 4: 1 link sleep
-                [self._canon(('SNVAng', 'STTLng'))],                                                                         # Act 5: 1 link sleep
-                [],                                                                                                           # Act 6: 0 links sleep (pure adaptive EEE/LPI)
-                [],                                                                                                           # Act 7: 0 links sleep (All active / OSPF)
+                [self._canon(('sea', 'sfo')), self._canon(('pit', 'ith')), self._canon(('atl', 'prn'))],  # Act 0: 3 links sleep
+                [self._canon(('sea', 'sfo')), self._canon(('pit', 'ith'))],                               # Act 1: 2 links sleep
+                [self._canon(('pit', 'ith')), self._canon(('atl', 'prn'))],                               # Act 2: 2 links sleep
+                [self._canon(('atl', 'prn'))],                                                            # Act 3: 1 link sleep
+                [self._canon(('pit', 'ith'))],                                                            # Act 4: 1 link sleep
+                [self._canon(('sea', 'sfo'))],                                                            # Act 5: 1 link sleep
+                [],                                                                                       # Act 6: 0 links sleep (EEE/LPI)
+                [],                                                                                       # Act 7: 0 links sleep (OSPF)
             ]
             self.core_actions = [list(self.core_switches) for _ in range(8)]
         elif num_cores == 4:
@@ -551,20 +575,13 @@ class GreenNetworkEnv(gym.Env):
             self.step_duration_s = SYNTHETIC_DEFAULT_STEP_DURATION_S
 
     def _init_real_traffic_source(self, split: Optional[str] = None, start_step: int = 0):
-        """Initializes or rebinds RealTrafficSource for Abilene data with strict continuity."""
+        """Legacy SNDlib Abilene real traffic loader has been purged (BLOCKER-4 closed)."""
         if self.real_traffic_loader is None:
-            from src.data.abilene_loader import AbileneDataLoader
-            self.real_traffic_loader = AbileneDataLoader()
-        from src.data.abilene_loader import RealTrafficSource
-        target_split = split or self.real_traffic_split
-        self.real_source = RealTrafficSource(
-            loader=self.real_traffic_loader,
-            split=target_split,
-            topology_type=self.topology_type,
-            start_step=start_step,
-            loop=self.real_traffic_loop,
-            strict_continuity=True,
-        )
+            raise ValueError(
+                "Legacy SNDlib Abilene 'real' traffic loader has been purged (BLOCKER-4 closed). "
+                "Provide a custom real_traffic_loader or use traffic_source='synthetic'."
+            )
+        self.real_source = self.real_traffic_loader
 
     def _select_real_episode_start(self, options: Dict[str, Any]) -> int:
         """Selects and validates a real-traffic episode starting index within the active split.

@@ -21,10 +21,14 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Union
 import numpy as np
 
+from src.config import get_config_section
+
+_ENV_CFG = get_config_section("environment")
+_PWR_CFG = get_config_section("power_model")
+
 JOULES_PER_KWH: float = 3_600_000.0
-SYNTHETIC_DEFAULT_STEP_DURATION_S: float = 720.0  # 24 h / 120-step synthetic diurnal cycle
-ABILENE_REAL_STEP_DURATION_S: float = 300.0       # 5-minute SNDlib Abilene sampling interval
-DEFAULT_CARBON_INTENSITY_G_PER_KWH: float = 420.0
+SYNTHETIC_DEFAULT_STEP_DURATION_S: float = float(_ENV_CFG["step_duration_s"])
+DEFAULT_CARBON_INTENSITY_G_PER_KWH: float = float(_PWR_CFG["base_carbon_intensity_g_per_kwh"])
 DEFAULT_CARBON_INTENSITY_KG_PER_KWH: float = DEFAULT_CARBON_INTENSITY_G_PER_KWH / 1000.0
 
 

@@ -643,3 +643,48 @@ def remove_bundle(model_path: str | os.PathLike) -> None:
     paths = bundle_component_paths(model_path)
     ops: List[StagedOp] = [(None, paths[name]) for name in (*PAYLOAD_COMPONENTS, COMPONENT_METADATA)]
     publish_staged_files(ops)
+
+
+def select_and_promote_safe_checkpoint(
+    val_records: List[Dict[str, Any]],
+    output_dir: str,
+    primary_save_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Select and promote the highest-saving QoS-safe checkpoint bundle.
+
+    Never promotes an unsafe ``final_model.zip`` when no QoS-safe candidate exists,
+    and preserves any pre-existing valid deployment bundle untouched.
+    """
+    safe_checkpoints = [
+        r for r in val_records
+        if r.get("is_qos_safe", False) and r.get("ppo", {}).get("energy_savings_percent") is not None
+    ]
+    best_dest_path = os.path.join(output_dir, "best_model.zip")
+
+    if safe_checkpoints:
+        best_checkpoint = max(safe_checkpoints, key=lambda r: float(r["ppo"]["energy_savings_percent"]))
+        promote_bundle(best_checkpoint["checkpoint_path"], best_dest_path)
+
+        deployed_path: Optional[str] = None
+        if primary_save_path:
+            os.makedirs(os.path.dirname(primary_save_path) or ".", exist_ok=True)
+            promote_bundle(best_dest_path, primary_save_path)
+            deployed_path = primary_save_path
+
+        return {
+            "best_checkpoint": best_checkpoint,
+            "safe_checkpoint_count": len(safe_checkpoints),
+            "best_model_path": best_dest_path,
+            "primary_model_path": deployed_path,
+            "deployment_updated": bool(deployed_path),
+            "selection_status": "SAFE_CANDIDATE_PROMOTED",
+        }
+
+    return {
+        "best_checkpoint": None,
+        "safe_checkpoint_count": 0,
+        "best_model_path": None,
+        "primary_model_path": None,
+        "deployment_updated": False,
+        "selection_status": "NO_QOS_SAFE_CHECKPOINT",
+    }

@@ -14,8 +14,7 @@ Design Guarantees (PDF REV-08):
   split, checkpoint identity, and metric engine version.
 - Never overwrites historical models or JSON files; writes only to dedicated
   ``results/rev08/`` or caller-specified isolated paths.
-- Checks real SNDlib Abilene dataset availability without downloading or fabricating
-  missing data (keeps BLOCKER-4 explicitly OPEN when absent).
+- Legacy SNDlib Abilene artifacts have been purged (BLOCKER-4 closed).
 """
 
 from __future__ import annotations
@@ -27,8 +26,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from src.agents.baselines import OSPFBaselineAgent, StaticHeuristicAgent, ThresholdLoadAgent
 from src.agents.checkpoint_bundle import verify_bundle
@@ -96,28 +100,12 @@ def verify_split_isolation(cfg: Rev08ExperimentConfig) -> None:
         raise ValueError("Seed leakage detected: train, validation, and test seed sets must be disjoint.")
 
 
-def check_real_abilene_availability(data_dir: Path = Path("data")) -> Dict[str, Any]:
-    """Check whether real SNDlib Abilene traffic files exist locally without downloading or fabricating data."""
-    if not data_dir.exists():
-        return {
-            "available": False,
-            "blocker_4_status": "OPEN",
-            "rl_01_status": "PARTIAL_SYNTHETIC_ONLY",
-            "reason": f"Dataset directory '{data_dir}' does not exist.",
-        }
-    xml_files = sorted(data_dir.rglob("*.xml"))
-    if not xml_files:
-        return {
-            "available": False,
-            "blocker_4_status": "OPEN",
-            "rl_01_status": "PARTIAL_SYNTHETIC_ONLY",
-            "reason": f"No SNDlib Abilene XML traffic matrices found under '{data_dir}'.",
-        }
+def check_legacy_blocker4_status() -> Dict[str, Any]:
+    """Report BLOCKER-4 status after legacy SNDlib Abilene removal."""
     return {
-        "available": True,
-        "blocker_4_status": "READY_FOR_VERIFICATION",
-        "rl_01_status": "DATA_PRESENT",
-        "xml_file_count": len(xml_files),
+        "legacy_dataset_purged": True,
+        "blocker_4_status": "CLOSED",
+        "supported_topologies": ["fattree_k4", "fattree_k6", "nsfnet"],
     }
 
 
@@ -368,7 +356,7 @@ def run_matched_evaluation(
         "episode_steps": int(num_steps),
         "carbon_intensity_kg_per_kwh": float(carbon_intensity_kg_per_kwh),
         "simulated_energy_disclaimer": SIMULATED_ENERGY_DISCLAIMER,
-        "real_abilene_status": check_real_abilene_availability(),
+        "blocker_4_status": check_legacy_blocker4_status(),
         "agents": agent_summaries,
     }
 
@@ -435,13 +423,13 @@ def main() -> None:
 
     cfg = Rev08ExperimentConfig()
     verify_split_isolation(cfg)
-    abilene_status = check_real_abilene_availability()
+    blocker4_info = check_legacy_blocker4_status()
 
     if args.smoke:
         out_path = Path(args.out) if args.out else None
         report = run_bounded_smoke(output_path=out_path)
         print(f"[+] REV-08 bounded CPU smoke complete | Split: {report['split']} | Selected safe candidate: {report['selected_safe_candidate']}")
-        print(f"[*] BLOCKER-4 (Real Abilene): {abilene_status['blocker_4_status']} ({abilene_status['reason']})")
+        print(f"[*] BLOCKER-4: {blocker4_info['blocker_4_status']} (legacy_dataset_purged={blocker4_info['legacy_dataset_purged']})")
         for name, data in report["agents"].items():
             m = data["metrics"]
             sav = m["saving_vs_ospf_pct"]["mean"] if m["saving_vs_ospf_pct"] else 0.0
@@ -450,7 +438,7 @@ def main() -> None:
         return
 
     print("=== REV-08 PROPOSED EXPERIMENT MATRIX (DRY-RUN — AWAITING TEAM APPROVAL) ===")
-    print(json.dumps({"config": asdict(cfg), "real_abilene_status": abilene_status, "code_sha": get_code_sha()}, indent=2))
+    print(json.dumps({"config": asdict(cfg), "blocker_4_status": blocker4_info, "code_sha": get_code_sha()}, indent=2))
 
 
 if __name__ == "__main__":

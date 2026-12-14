@@ -9,6 +9,8 @@ from __future__ import annotations
 from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple
 import numpy as np
 
+from src.config import get_config_section
+
 
 class GreenRewardEngine:
     """Computes step reward and per-component diagnostics for ``GreenNetworkEnv``."""
@@ -33,6 +35,9 @@ class GreenRewardEngine:
         self.sla_delay_ms = float(sla_delay_ms)
         self.min_dwell_steps = int(min_dwell_steps)
         self.override_penalty_weight = float(override_penalty_weight)
+        self.coeffs: Dict[str, float] = {
+            str(k): float(v) for k, v in get_config_section("reward")["coefficients"].items()
+        }
 
     @staticmethod
     def _estimate_k6_safe_cores(decision_demand: float) -> int:
@@ -78,13 +83,14 @@ class GreenRewardEngine:
     ) -> Tuple[float, Dict[str, float]]:
         """Compute scalar step reward and full ``reward_components`` dictionary."""
         cfg = self.reward_cfg
+        c = self.coeffs
         if is_link_level:
             link_saving_ratio = sleeping_links_now_count / max(1.0, total_backbone_links)
-            energy_reward = link_saving_ratio * 16.0 * (self.energy_weight / 2.5) * cfg["energy"]
+            energy_reward = link_saving_ratio * c["energy_base_reward"] * (self.energy_weight / 2.5) * cfg["energy"]
             waste_penalty = 0.0
         else:
             core_saving_ratio = (total_core_count - active_core_count) / max(1.0, total_core_count)
-            energy_reward = core_saving_ratio * 16.0 * (self.energy_weight / 2.5) * cfg["energy"]
+            energy_reward = core_saving_ratio * c["energy_base_reward"] * (self.energy_weight / 2.5) * cfg["energy"]
 
             effective_demand_for_waste = max(total_demand_mbps, predicted_next_demand_mbps)
             if int(total_core_count) == 9:
@@ -97,9 +103,9 @@ class GreenRewardEngine:
                 estimated_safe_cores = self._estimate_k6_safe_cores(decision_demand)
                 waste_penalty = 0.0
                 if active_core_count > estimated_safe_cores:
-                    waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
+                    waste_penalty = (active_core_count - estimated_safe_cores) * c["waste_penalty_per_core"] * cfg["waste"]
                 elif active_core_count < estimated_safe_cores:
-                    waste_penalty = (estimated_safe_cores - active_core_count) * 4.5 * cfg["congestion"]
+                    waste_penalty = (estimated_safe_cores - active_core_count) * c["deficit_penalty_per_core"] * cfg["congestion"]
             else:
                 estimated_safe_cores = max(1, int(np.ceil(effective_demand_for_waste / 1100.0)))
                 core_set: Set[str] = set(core_switches)
@@ -110,28 +116,28 @@ class GreenRewardEngine:
                 backbone_max_util = max(backbone_utils) if backbone_utils else max_utilization
                 waste_penalty = 0.0
                 if active_core_count > estimated_safe_cores and backbone_max_util < 0.70:
-                    waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
+                    waste_penalty = (active_core_count - estimated_safe_cores) * c["waste_penalty_per_core"] * cfg["waste"]
 
-        delay_penalty = (avg_delay_ms / 2.5) * self.delay_weight * cfg["delay"]
+        delay_penalty = (avg_delay_ms / c["delay_norm_ms"]) * self.delay_weight * cfg["delay"]
         if avg_delay_ms > self.sla_delay_ms:
-            delay_penalty += (avg_delay_ms - self.sla_delay_ms) * 6.0 * cfg["delay"]
+            delay_penalty += (avg_delay_ms - self.sla_delay_ms) * c["sla_delay_excess_coeff"] * cfg["delay"]
 
-        loss_penalty = (packet_loss_rate * 50.0) * self.loss_weight * cfg["loss"]
-        congestion_penalty = (congested_links_count * 1.5 * cfg["congestion"]) if congested_links_count > 0 else 0.0
-        switching_penalty = 0.2 * cfg["switching"] if action_changed else 0.0
+        loss_penalty = (packet_loss_rate * c["loss_scale"]) * self.loss_weight * cfg["loss"]
+        congestion_penalty = (congested_links_count * c["congestion_per_link"] * cfg["congestion"]) if congested_links_count > 0 else 0.0
+        switching_penalty = c["switching_cost"] * cfg["switching"] if action_changed else 0.0
 
         flapping_penalty = 0.0
         if action_changed and steps_in_action < self.min_dwell_steps and not overridden:
-            flapping_penalty = float(self.min_dwell_steps - steps_in_action) * 1.5 * cfg.get("switching", 1.0)
+            flapping_penalty = float(self.min_dwell_steps - steps_in_action) * c["flapping_per_step"] * cfg.get("switching", 1.0)
 
-        wakeup_mult = 0.5
+        wakeup_mult = c["wakeup_mult_base"]
         if switch_wakeups > 0:
             if traffic_growth_rate > 0.08 and max_utilization < 0.75 and packet_loss_rate <= 1e-5:
-                wakeup_mult = 0.30
+                wakeup_mult = c["wakeup_mult_proactive"]
             elif max_utilization >= 0.85 or packet_loss_rate > 0.005:
-                wakeup_mult = 0.75
+                wakeup_mult = c["wakeup_mult_reactive"]
         wakeup_penalty = wakeup_mult * switch_wakeups * cfg["wakeup"]
-        port_wakeup_penalty = 0.05 * port_wakeups * cfg["wakeup"]
+        port_wakeup_penalty = c["port_wakeup_coeff"] * port_wakeups * cfg["wakeup"]
 
         override_penalty = 0.0
         if overridden and self.override_penalty_weight > 0.0:

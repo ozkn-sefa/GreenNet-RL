@@ -338,16 +338,16 @@ def test_reward_function_counterfactuals_zero_traffic_and_invalid_config():
 # REV-05 024-B: green_mode mismatch, provenance, unloaded arena, API/CLI & safe selection
 # ---------------------------------------------------------------------------
 def test_equal_shape_green_mode_mismatch_rejected(tmp_path: Path):
-    """024-B (C5). Abilene switch_sleep and link_level share (34,)/Discrete(8) spaces yet reject cross-loading."""
+    """024-B (C5). NSFNET switch_sleep and link_level share observation/action spaces yet reject cross-loading."""
     env_sw = GreenNetworkEnv(
-        topology_type="abilene",
+        topology_type="nsfnet",
         green_mode="switch_sleep",
         traffic_source="synthetic",
         max_steps_per_episode=16,
         training_mode=True,
     )
     env_ll = GreenNetworkEnv(
-        topology_type="abilene",
+        topology_type="nsfnet",
         green_mode="link_level",
         traffic_source="synthetic",
         max_steps_per_episode=16,
@@ -356,7 +356,7 @@ def test_equal_shape_green_mode_mismatch_rejected(tmp_path: Path):
     assert env_sw.observation_space == env_ll.observation_space
     assert env_sw.action_space == env_ll.action_space
 
-    ckpt_sw = str(tmp_path / "abilene_switch_sleep.zip")
+    ckpt_sw = str(tmp_path / "nsfnet_switch_sleep.zip")
     GreenRLAgent(env=env_sw, algo="PPO", device="cpu", seed=42).train(total_timesteps=256, save_path=ckpt_sw)
 
     with pytest.raises(ValueError, match="green_mode mismatch"):
@@ -530,23 +530,22 @@ def test_cli_consumers_require_explicit_valid_checkpoint_and_load_cleanly(tmp_pa
 
 def test_safe_checkpoint_selection_blocks_unsafe_final_and_preserves_existing_deployment(tmp_path: Path):
     """024-B (Safe Selection). Unsafe runs never overwrite best_model.zip or pre-existing deployment bundles."""
-    from src.agents.checkpoint_bundle import sha256_file, verify_bundle
-    from scripts.train_full_abilene import select_and_promote_safe_checkpoint
+    from src.agents.checkpoint_bundle import select_and_promote_safe_checkpoint, sha256_file, verify_bundle
 
-    out_dir = tmp_path / "abilene_run"
+    out_dir = tmp_path / "nsfnet_run"
     deploy_dir = tmp_path / "deploy"
     out_dir.mkdir()
     deploy_dir.mkdir()
 
     env_ab = GreenNetworkEnv(
-        topology_type="abilene",
+        topology_type="nsfnet",
         green_mode="link_level",
         traffic_source="synthetic",
         max_steps_per_episode=16,
         training_mode=True,
     )
     # 1. Pre-existing valid deployment bundle on disk.
-    prev_deploy = deploy_dir / "ppo_green_agent_abilene.zip"
+    prev_deploy = deploy_dir / "ppo_green_agent_nsfnet.zip"
     GreenRLAgent(env=env_ab, algo="PPO", device="cpu", seed=10).train(total_timesteps=256, save_path=str(prev_deploy))
     prev_meta = verify_bundle(prev_deploy, require_metadata=True)
     assert prev_meta is not None

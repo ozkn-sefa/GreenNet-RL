@@ -213,20 +213,10 @@ class SimulationEngine:
                 raise
 
     def set_topology(self, topo_name: str):
-        """Switches active simulation network topology (fattree_k4, fattree_k6, nsfnet, abilene)."""
+        """Switches active simulation network topology (fattree_k4, fattree_k6, nsfnet)."""
         canonical = validate_topology(topo_name)
         with self._lock:
-            if canonical == "abilene":
-                new_env = GreenNetworkEnv(
-                    topology_type="abilene",
-                    green_mode="link_level",
-                    traffic_source="real",
-                    real_traffic_split="val",
-                    real_traffic_loop=True,
-                    max_steps_per_episode=1000,
-                )
-            else:
-                new_env = GreenNetworkEnv(topology_type=canonical, max_steps_per_episode=1000)
+            new_env = GreenNetworkEnv(topology_type=canonical, max_steps_per_episode=1000)
 
             new_obs, new_info = new_env.reset(seed=42)
             self.env = new_env
@@ -282,15 +272,14 @@ class SimulationEngine:
 
         now_str = datetime.datetime.now().strftime("%H:%M:%S")
 
-        # Specific intelligence for Link-Level WAN Green Optimization (Abilene)
+        # Specific intelligence for Link-Level WAN Green Optimization
         if is_link_level:
             sleep_count = len(sleeping_links)
-            total_backbone_links = 15
             readable_sleep = ", ".join([l.replace("->", " ⇄ ") for l in sorted(sleeping_links)]) or "Tüm Hatlar Aktif"
 
             if self.active_mode == "OSPF":
                 title = "OSPF Modu (Tüm Hatlar Açık)"
-                msg = f"SNDlib Abilene omurgasında tüm 15 fiber hat ve 12 PoP router devrede. Enerji tasarrufu: %0 (İsraf yüksek)."
+                msg = "WAN omurgasında tüm fiber hatlar ve router'lar devrede. Enerji tasarrufu: %0 (İsraf yüksek)."
                 type_class = "ospf"
             elif burst:
                 title = "⚡ Ani WAN Trafik Dalgası (Burst)"
@@ -298,7 +287,7 @@ class SimulationEngine:
                 type_class = "burst"
             elif sleep_count > len(prev_sleep_links):
                 title = f"🌙 Hat EEE Uyku Modu ({readable_sleep})"
-                msg = f"Gerçek trafik matrisi sakin ({demand} Mbps, max doluluk %{util_pct}). 12 router aktif tutulup {sleep_count} yedek hat LPI uykusuna alındı. Tasarruf: %{savings}!"
+                msg = f"Trafik sakin ({demand} Mbps, max doluluk %{util_pct}). Router'lar aktif tutulup {sleep_count} yedek hat LPI uykusuna alındı. Tasarruf: %{savings}!"
                 type_class = "scale_down"
             elif sleep_count < len(prev_sleep_links):
                 title = "📈 Kapasite Hatları Uyandırıldı"
@@ -307,11 +296,11 @@ class SimulationEngine:
             else:
                 if sleep_count > 0:
                     title = "🌿 Yeşil WAN Optimizasyonu"
-                    msg = f"Gerçek SNDlib Abilene trafiği taşınıyor ({demand} Mbps). {sleep_count} yedek fiber link uykuda tutularak %{savings} enerji tasarrufu korunuyor."
+                    msg = f"WAN trafiği taşınıyor ({demand} Mbps). {sleep_count} yedek fiber link uykuda tutularak %{savings} enerji tasarrufu korunuyor."
                     type_class = "eco"
                 else:
                     title = "⚡ Tam Kapasite Omurga"
-                    msg = f"Yüksek WAN trafiği ({demand} Mbps). 12 şehir PoP router ve 15 omurga hattının tamamı devrede."
+                    msg = f"Yüksek WAN trafiği ({demand} Mbps). Tüm WAN router ve omurga hatları devrede."
                     type_class = "peak"
 
             return {
@@ -789,7 +778,7 @@ def apply_trained_model():
                 assert sim.rl_agent is not None
 
                 ar.models_dir = models_dir
-                if topo != "abilene" and ar.topology_type != topo:
+                if ar.topology_type != topo:
                     ar.set_topology(topo)
                 if ar.topology_type == topo:
                     ar.load_rl_agent(model_path=str(ckpt_path), algo=resolved_algo)
