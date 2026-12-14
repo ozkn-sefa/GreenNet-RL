@@ -1,347 +1,287 @@
 # GreenNet-RL 🌿
 
-**Pekiştirmeli Öğrenme ile Enerji Verimli Ağ Trafiği Optimizasyonu**
+**Pekiştirmeli Öğrenme (RL) ile Enerji Duyarlı Akıllı Veri Merkezi ve SDN Trafik Optimizasyonu**
 
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
-[![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29.0-green.svg)](https://gymnasium.farama.org/)
-[![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-2.3.0-blueviolet.svg)](https://stable-baselines3.readthedocs.io/)
+[![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29+-green.svg)](https://gymnasium.farama.org/)
+[![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-2.3+-blueviolet.svg)](https://stable-baselines3.readthedocs.io/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-red.svg)](https://pytorch.org/)
-[![Local Pytest](https://img.shields.io/badge/Local%20Pytest-122%20passed-brightgreen.svg)]()
+[![Local Pytest](https://img.shields.io/badge/Local%20Pytest-251%20passed-brightgreen.svg)]()
 
 ---
 
 ## İçindekiler
 1. [Proje Hakkında](#1-proje-hakkında)
-2. [Sistem Mimarisi ve Matematiksel Model](#2-sistem-mimarisi-ve-matematiksel-model)
-3. [Ağ Topolojileri](#3-ağ-topolojileri)
-4. [Kurulum ve Doğrulama](#4-kurulum-ve-doğrulama)
-5. [Çalıştırma, Eğitim ve Analiz Komutları](#5-çalıştırma-eğitim-ve-analiz-komutları)
-6. [Deneysel Bulgular: PPO v1 vs. PPO v2 Karşılaştırması](#6-deneysel-bulgular-ppo-v1-vs-ppo-v2-karşılaştırması)
-7. [Kontrollü QoS Kök Neden ve İyileştirme Deneyleri (Pilot v3 Temeli)](#7-kontrollü-qos-kök-neden-ve-iyileştirme-deneyleri-pilot-v3-temeli)
-8. [Akademik Sınırlar ve Bilinen Kısıtlar](#8-akademik-sınırlar-ve-bilinen-kısıtlar)
-9. [Teknik Revizyon Günlüğü](#9-teknik-revizyon-günlüğü)
-10. [Proje Dizin Yapısı](#10-proje-dizin-yapısı)
-11. [Geliştirme Yol Haritası](#11-geliştirme-yol-haritası)
+2. [Sistem Mimarisi, Hibrit Veri Merkezi Trafiği ve Matematiksel Model](#2-sistem-mimarisi-hibrit-veri-merkezi-trafiği-ve-matematiksel-model)
+3. [Desteklenen Ağ Topolojileri](#3-desteklenen-ağ-topolojileri)
+4. [Merkezi Yapılandırma (`config.json`) ve REV-05 Doğrulanmış Paketler](#4-merkezi-yapılandırma-configjson-ve-rev-05-doğrulanmış-paketler)
+5. [Kurulum ve Hızlı Başlangıç Komutları](#5-kurulum-ve-hızlı-başlangıç-komutları)
+6. [Doğrulanmış Unseen Test-Split Benchmark Sonuçları (`hybrid_dc`)](#6-doğrulanmış-unseen-test-split-benchmark-sonuçları-hybrid_dc)
+7. [Akademik Sınırlar ve Bilinen Kısıtlar](#7-akademik-sınırlar-ve-bilinen-kısıtlar)
+8. [Teknik Revizyon Günlüğü ve Mimari Dokümantasyon](#8-teknik-revizyon-günlüğü-ve-mimari-dokümantasyon)
+9. [Proje Dizin Yapısı](#9-proje-dizin-yapısı)
+10. [Lisans ve Atıf](#10-lisans-ve-atıf)
 
 ---
 
 ## 1. Proje Hakkında
 
-**GreenNet-RL**, veri merkezi ağlarında (Data Center Networks - DCN) ve geniş alan ağlarında (WAN) dinamik trafik dalgalanmalarına uyum sağlayarak ağ omurgasındaki gereksiz anahtarları ve bağlantıları derin uyku (chassis deep-sleep) veya düşük güç durumuna (IEEE 802.3az EEE/LPI) geçiren, bunu yaparken Hizmet Kalitesi (QoS - Quality of Service) gereksinimlerini (gecikme, paket kaybı, SLA ihlali) koruyan bir **Pekiştirmeli Öğrenme (Reinforcement Learning - RL)** araştırma ortamıdır.
+**GreenNet-RL**, veri merkezi ağlarında (Data Center Networks - DCN) ve geniş alan omurga ağlarında (WAN / NSFNET) dinamik trafik dalgalanmalarına otonom uyum sağlayarak omurgadaki yedekli anahtarları hızlı uyanabilen bekleme moduna (8W Fast-Wake Standby) veya bağlantılarını düşük güç durumuna (IEEE 802.3az EEE/LPI) geçiren, bu sırada Hizmet Kalitesi (QoS: uçtan uca gecikme, paket kaybı, SLA ihlali) sınırlarını koruyan **Pekiştirmeli Öğrenme (Reinforcement Learning - RL)** tabanlı bir simülasyon ve SDN kontrol ortamıdır.
 
-Klasik yönlendirme mekanizmaları (OSPF/ECMP), ağ trafiği dip noktadayken dahi tüm omurga anahtarlarını tam kapasitede çalıştırarak ciddi bir enerji israfına yol açar. GreenNet-RL; **NetworkX** graf mimarisi, **Gymnasium** uyumlu MDP simülasyonu, **Stable-Baselines3 PPO** ajanı ve kural-tabanlı **SafeFilter** güvenlik mekanizmasını bir araya getirerek ağdaki enerji–QoS ödünleşimini (trade-off) çok amaçlı ödül optimizasyonu ile çözer.
+Klasik yönlendirme mekanizmaları (OSPF/ECMP), ağ trafiği düşük seviyelerdeyken dahi tüm omurga anahtarlarını tam kapasitede çalıştırarak enerji israfına yol açar. GreenNet-RL; **NetworkX** çok-yollu graf mimarisi, **Gymnasium** MDP ortamı, **Stable-Baselines3 (PPO ve DQN)** ajanları, nedensel (causal) **SafeFilter** güvenlik kalkanı, **SHA-256 doğrulamalı REV-05 model paketleri** ve saf Python **SDN PolicyBridge** katmanını bir araya getirerek enerji–QoS ödünleşimini sızıntısız (leakage-free) ampirik veri merkezi iş yükleri üzerinde çözer.
 
 ---
 
-## 2. Sistem Mimarisi ve Matematiksel Model
+## 2. Sistem Mimarisi, Hibrit Veri Merkezi Trafiği ve Matematiksel Model
 
-### A. Mimari Akış Diyagramı
+### A. Adım Döngüsü ve Nedensel Güvenlik Akışı (`RL-05`)
 
 ```mermaid
 flowchart TD
-    subgraph ControlLoop ["Adım Döngüsü (Step Loop)"]
-        Agent["PPO Politikası (MlpPolicy)"] -->|"Ham Eylem (a_raw)"| Filter{"SafeFilter Kontrolü"}
-        Telemetry["Geçmiş Telemetri (t-1)"] --> Filter
-        Filter -->|"Güvenli ise"| AppliedAction["Uygulanan Eylem (a_t)"]
-        Filter -->|"Riskli ise (Override)"| SafeUpgrade["Güvenli Eyleme Yükseltme"]
+    subgraph ControlLoop ["Nedensel Adım Döngüsü (Step Loop)"]
+        Config["Merkezi config.json"] --> EnvInit["GreenNetworkEnv & PowerModel"]
+        Bundle["REV-05 SHA-256 Bundle (PPO / DQN)"] --> Agent["GreenRLAgent + VecNormalize"]
+        Agent -->|"Ham Eylem (requested_action)"| Filter{"Nedensel SafeFilter (RL-05)"}
+        Telemetry["Geçmiş Telemetri (t ve t-1, t+1 sızıntısı yok)"] --> Filter
+        Filter -->|"Güvenli"| AppliedAction["Uygulanan Eylem (applied_action)"]
+        Filter -->|"Riskli (action_overridden=True)"| SafeUpgrade["Minimum Güçlü Güvenli Üst Eylem"]
         SafeUpgrade --> AppliedAction
 
-        AppliedAction --> Topology["NetworkX Ağ Topolojisi"]
-        TrafficGen["Trafik Üretici (Adım t Trafiği)"] --> Routing["ECMP En Kısa Yol Yönlendirme"]
-        Topology --> Routing
+        AppliedAction --> Routing["FlowRoutingEngine (ECMP / Aktif Alt-Graf)"]
+        HybridTraffic["Hybrid DC Trafik (DCTCP / VL2 / FB_Hadoop + Alibaba Trace)"] --> Routing
 
-        Routing --> QoS["QoS Analizi (Gecikme, Kayıp, Darboğaz)"]
-        AppliedAction --> PowerModel["Güç ve Enerji Modeli (IEEE 802.3az + Uyku)"]
+        Routing --> QoS["QoS Metrikleri (Ağırlıklı Gecikme, Kayıp, SLA)"]
+        AppliedAction --> PowerModel["Güç Modeli (140W Aktif / 8W Uyku + 350J Uyanma + EEE/LPI)"]
 
-        QoS --> RewardEngine["Çok Amaçlı Ödül Motoru"]
+        QoS --> RewardEngine["GreenRewardEngine (Çok Amaçlı Ödül)"]
         PowerModel --> RewardEngine
-
-        RewardEngine -->|"r_t (Normalize)"| RolloutBuffer["SB3 Rollout Buffer"]
         QoS --> NextObs["Yeni Gözlem (s_t+1)"]
         NextObs --> Agent
     end
 ```
 
-### B. Çok Amaçlı Ödül Fonksiyonu
+### B. Ampirik Veri Merkezi Trafiği (`hybrid_dc`) ve Sızıntısız Bölme İzolasyonu
 
-Ajanın optimizasyon hedefi, enerji tasarrufunu maksimize ederken QoS cezalarını minimize etmektir:
+`src/data/dc_traffic_loader.py` ve `src/network/traffic.py`, harici veri indirmeye ihtiyaç duymadan (sıfır dış ağ bağımlılığıyla) yayımlanmış veri merkezi akış karakteristiğini ve küme zaman serilerini birleştirir:
+
+- **Ağır Kuyruklu Ampirik Akış Boyutu CDF'leri:** Microsoft Web Search (`DCTCP_CDF`), Data Mining (`VL2_CDF`) ve Meta Hadoop (`FB_Hadoop_CDF`) dağılımlarından fare (mice) ve çok adımlı kalıcı fil (elephant) akışları örneklenir.
+- **Küme Zaman Serisi Zarfları:** Alibaba (`pai_jobs`) tarzı günlük (diurnal) dalgalanma ve ani sıçrama (burst) zarfları (2.207 zaman dilimi) üzerinden gerçekçi yük değişimleri üretilir; isteğe bağlı yerel CSV/`tar.gz` iz dosyaları akış (streaming) modunda okunabilir.
+- **Topolojiye Duyarlı Yerellik (Locality):** Fat-Tree topolojilerinde kabin içi (intra-rack), pod içi (intra-pod) ve podlar arası (inter-pod) trafik oranları gerçekçi veri merkezi yerellik matrisleriyle modellenir.
+- **Sızıntısız (Leakage-Free) Train / Val / Test İzolasyonu:**
+  - Kronolojik zaman serisi bölmesi `%70 Train (1.539 dilim)` / `%15 Val (329 dilim)` / `%15 Test (331 dilim)` oranlarıyla ve sınırlar arasında **`embargo_steps = 4`** güvenlik tamponuyla ayrılır.
+  - Simülasyon tohumları kesişimsiz aralıklara kilitlenmiştir: **Train `[0, 50.000)`**, **Validation `[60.000, 70.000)`**, **Test `[70.000, 80.000)`**.
+  - `diurnal_slope` (yük eğimi) özniteliği yalnızca geçmiş adımlardan (`t` ve `t-1`) hesaplanır; gelecekteki `t+1` talebine kesinlikle bakılmaz (`RL-05`).
+
+### C. Çok Amaçlı Ödül Fonksiyonu (`GreenRewardEngine`)
+
+`src/env/reward_engine.py` modülü enerji tasarrufunu maksimize ederken aşırı tahsisatı, gecikmeyi, paket kaybını ve kararsız anahtar geçişlerini cezalandırır:
 
 $$
 R_t = \left( R_{\text{energy}} - P_{\text{waste}} - P_{\text{delay}} - P_{\text{loss}} - P_{\text{congestion}} - P_{\text{switching}} - P_{\text{flapping}} - P_{\text{wakeup}} - P_{\text{port\_wakeup}} - P_{\text{override}} \right) \times \text{scale}
 $$
 
-#### 1. Enerji Tasarrufu Ödülü ($R_{\text{energy}}$)
+- **Enerji Tasarrufu ($R_{\text{energy}}$):** Uyutulan core anahtar oranına göre pozitif ödül üretir (`energy_base_reward = 16.0`, `energy_weight = 2.5`).
+- **Omurga İsraf / Eksiklik Cezası ($P_{\text{waste}}$):** Yalnızca omurga (`core-agg` / podlar arası) kullanımına duyarlıdır (`C9` düzeltmesi); alakasız kenar tıkanıklıkları aşırı core tahsisat cezasını (`waste_penalty_per_core = 3.5`) bastırmaz.
+- **QoS Cezaları ($P_{\text{delay}}, P_{\text{loss}}, P_{\text{congestion}}$):** Trafik ağırlıklı ortalama gecikme, SLA gecikme aşımı (`sla_delay_ms_fattree = 3.5 ms`), paket kaybı (`sla_loss_rate = 0.01`, yani `%1.0`) ve darboğaz bağlantı sayısı üzerinden hesaplanır.
+- **Geçiş ve Uyanma Cezaları ($P_{\text{switching}}, P_{\text{flapping}}, P_{\text{wakeup}}, P_{\text{port\_wakeup}}$):** Minimum bekleme süresinden (`min_dwell_steps = 3`) erken yapılan anahtar değişimlerini ve şasi/port uyanma enerjisini (`350.0 J` / `2.0 J`) cezalandırır.
 
-$$
-R_{\text{energy}} = \frac{N_{\text{total\_cores}} - N_{\text{active\_cores}}}{N_{\text{total\_cores}}} \times 16.0 \times \frac{w_e}{2.5}
-$$
+### D. SafeFilter Güvenlik Mekanizması
 
-Fat-Tree k=4 için:
-- 1 Core aktifken: $R_{\text{energy}} = 12.0$ (%75 tasarruf)
-- 2 Core aktifken: $R_{\text{energy}} = 8.0$ (%50 tasarruf)
-- 4 Core aktifken: $R_{\text{energy}} = 0.0$ (%0 tasarruf)
-
-#### 2. Aşırı Tahsisat / İsraf Cezası ($P_{\text{waste}}$)
-
-Talep düşükken gereksiz omurga anahtarlarının açık tutulmasını cezalandırır ($N_{\text{active}} > N_{\text{safe}}$ ve $\text{MaxUtil} < 0.70$ olduğunda):
-
-$$
-P_{\text{waste}} = (N_{\text{active}} - N_{\text{safe}}) \times 3.5 \times w_{\text{waste}}
-$$
-
-#### 3. Gecikme Cezası ($P_{\text{delay}}$)
-
-Trafik ağırlıklı uçtan uca ortalama gecikme ve SLA eşik aşımı cezası:
-
-$$
-P_{\text{delay}} = \frac{D_{\text{avg}}}{2.5} \times w_d + \max\left(0, D_{\text{avg}} - \text{SLA}_{\text{delay}}\right) \times 6.0 \times w_d
-$$
-
-#### 4. Paket Kaybı Cezası ($P_{\text{loss}}$)
-
-$$
-P_{\text{loss}} = (\text{Loss}_{\text{rate}} \times 50.0) \times w_{\text{loss}} \times \text{cfg}_{\text{loss}}
-$$
-
-#### 5. Geçiş ve Kararsızlık Cezaları ($P_{\text{switching}}, P_{\text{flapping}}, P_{\text{wakeup}}, P_{\text{port\_wakeup}}$)
-
-Anahtarların sürekli açılıp kapanmasını, minimum bekleme süresini (dwell time < 3 adım), anahtar ve port link training uyanma enerji maliyetlerini sınırlar.
-
-#### 6. Güvenlik Filtresi Müdahale Cezası ($P_{\text{override}}$)
-
-Ajanın güvenli olmayan ham eylemler seçip SafeFilter'a tembelce yaslanmasını cezalandırmak üzere yapılandırılabilir bileşen (varsayılan: 0.0).
-
-### C. SafeFilter Güvenlik Mekanizması
-
-SafeFilter, ajanın önerdiği eylemin ($a_{\text{raw}}$) ağda tıkanıklık veya SLA ihlali yaratıp yaratmayacağını geçmiş telemetri ($t-1$) ve güvenlik marjı ($h$) üzerinden denetler:
-- Eylem güvenliyse doğrudan uygulanır.
-- Eylem güvensizse (tahmini doluluk > %85 veya tahmini gecikme > SLA), sistem eylemi en az güç tüketen güvenli üst eyleme (örneğin 1 core $\rightarrow$ 4 core) yükseltir.
+`SafeFilter` (`src/env/green_network_env.py` ve `src/agents/safety.py`), ajanın önerdiği ham eylemin (`requested_action`) aktif ağ grafında bağlantı kopukluğu, aşırı doluluk (`safe_util_limit = 0.85`, `safety_headroom = 1.25`) veya SLA aşımı yaratıp yaratmayacağını mevcut nedensel durum üzerinden denetler. Eylem riskliyse minimum güç tüketen güvenli üst eyleme yükseltilir ve telemetride `action_overridden = True` olarak raporlanır.
 
 ---
 
-## 3. Ağ Topolojileri
+## 3. Desteklenen Ağ Topolojileri
 
-| Topoloji | Düğüm Sayısı | Anahtar Dağılımı | Bağlantı Sayısı | Bant Genişliği | Durum |
+Merkezi `TopologyFactory` (`src/network/topology.py`) aşağıdaki üç doğrulanmış topolojiyi destekler (geçersiz topoloji adlarında sessiz geri dönüş yapılmaz, açık `ValueError` üretilir):
+
+| Topoloji Anahtarı | Düğüm Yapısı | Katman Dağılımı | Bağlantı Sayısı | Varsayılan Kapasite | Kullanım Senaryosu |
 |---|---|---|---|---|---|
-| **Fat-Tree k=4** | 20 Switch, 16 Host | 4 Core, 8 Aggregation, 8 Edge | 48 Link (32 omurga/pod + 16 host) | 1.0 Gbps / link (16 Gbps omurga bisection) | **PPO v1 ve v2 Pilotları Tamamlandı** (Genel QoS güvenlik hedefleri henüz karşılanmadı) |
-| **Fat-Tree k=6** | 45 Switch, 54 Host | 9 Core, 18 Aggregation, 18 Edge | 162 Link | 1.0 Gbps / link | **Altyapı Hazır (Henüz PPO Eğitimi Yapılmadı)** |
-| **SNDlib Abilene** | 12 Router (PoP) | WAN Omurga Grafı | 30 Yönlü Link (15 Çift) | 2.5 Gbps / link | **Pilot Eğitildi** (48.096 gerçek talep matrisi) |
-
-> [!IMPORTANT]
-> **Fat-Tree k=6 Durumu**: k=6 topolojisi kod mimarisinde, eylem haritalamasında ve test paketinde tam desteklenmektedir; ancak donanım ve süre sınırları gereği **k=6 üzerinde henüz uzun PPO eğitimi başlatılmamıştır**.
+| **`fattree_k4`** | 20 Switch, 16 Host (36 Düğüm) | 4 Core, 8 Aggregation, 8 Edge | 48 Yönsüz Bağlantı (32 omurga/pod + 16 host) | 1.000 Mbps / link (16 Gbps bisection) | Birincil DCN `hybrid_dc` eğitim, benchmark ve canlı web arenası |
+| **`fattree_k6`** | 45 Switch, 54 Host (99 Düğüm) | 9 Core, 18 Aggregation, 18 Edge | 162 Yönsüz Bağlantı | 1.000 Mbps / link (54 Gbps bisection) | Büyük ölçekli DCN çok-yollu konsolidasyon ve ölçeklenebilirlik |
+| **`nsfnet`** | 14 Switch, 14 Host (28 Düğüm) | 4 Core Transit, 4 Agg, 6 Edge | 35 Bağlantı (21 WAN omurga + 14 host) | 1.000 Mbps (`TopologyFactory`) | Geniş alan omurga ağı (WAN) topoloji ve yönlendirme doğrulaması |
 
 ---
 
-## 4. Kurulum ve Doğrulama
+## 4. Merkezi Yapılandırma (`config.json`) ve REV-05 Doğrulanmış Paketler
 
-**Gereksinimler:** Python **3.12** önerilir (`numpy<2.0.0` uyumluluğu için).
+### A. Merkezi `config.json` (`src/config.py`)
+Tüm fiziksel güç parametreleri, ortam sabitleri, ödül katsayıları, `SafeFilter` eşikleri, PPO/DQN hiperparametreleri ve veri bölmesi sınırları kök dizindeki `config.json` dosyasından dinamik (dosya değişiklik zamanı / `mtime` duyarlı) olarak yüklenir:
+- **Güç Modeli (`power_model`):** `chassis_base_power_w = 140.0 W`, `switch_sleep_power_w = 8.0 W` (hızlı uyanan bekleme modu), `port_active_power_w = 12.0 W`, `port_lpi_power_w = 1.0 W`, `wakeup_energy_penalty_j = 350.0 J`, `wakeup_latency_s = 2.5 s`, `base_carbon_intensity_g_per_kwh = 420.0`.
+- **Ortam ve SLA (`environment`):** `step_duration_s = 720.0 s`, `sla_delay_ms_fattree = 3.5 ms`, `sla_loss_rate = 0.01` (`%1.0`), `min_dwell_steps = 3`, `train_seed_limit = 50000`.
+- **Ajanlar (`agents`):** `gamma = 0.98`, `learning_rate = 3e-4`, PPO (`n_steps = 256`, `batch_size = 64`, `ent_coef = 0.02`, `net_arch = [128, 128]`) ve DQN (`buffer_size = 10000`, `batch_size = 64`, `net_arch = [128, 128]`).
+
+### B. REV-05 SHA-256 Checkpoint Paketleri (`src/agents/checkpoint_bundle.py`)
+Model ağırlıkları tek başına ham `.zip` olarak yüklenmez; `save_sb3_bundle`, `verify_bundle` ve `promote_bundle` mekanizmasıyla atomik paketler halinde yönetilir:
+- Her model paketi; SB3 ağırlık arşivini (`.zip`), yan bileşenlerini (PPO için `*_vecnormalize.pkl`, DQN için `*_replay_buffer.pkl`) ve kriptografik SHA-256 özetlerini içeren `*_metadata.json` manifestosunu bir arada doğrular.
+- Topoloji, algoritma (`PPO`/`DQN`), gözlem/eylem uzayı boyutları, `green_mode` ve politika kökeni (`pure_ppo`, `pure_dqn`, `experimental_bc_ppo_hybrid`) yükleme anında zorunlu olarak denetlenir.
+- Doğrulanmış bir paket bulunmadığında web sunucusu ve arena sahte RL metriği üretmez; durumu açıkça `rl_policy_loaded = False` ve `active_policy_type = "UNLOADED"` olarak bildirir (`RL-04` & `SEC-02`).
+
+---
+
+## 5. Kurulum ve Hızlı Başlangıç Komutları
+
+### A. Sanal Ortam ve Kurulum (Windows PowerShell, Python 3.10–3.12)
 
 ```powershell
-# 1. Depoyu klonlayın ve kök dizine geçin
+# 1. Depoyu klonlayın ve proje dizinine geçin
 git clone https://github.com/ozkn-sefa/GreenNet-RL.git
 cd GreenNet-RL
 
-# 2. Sanal ortamı oluşturun ve etkinleştirin (Windows PowerShell)
+# 2. Sanal ortam oluşturun ve etkinleştirin
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 3. Bağımlılıkları kurun
+# 3. Bağımlılıkları yükleyin
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python -m pip install pytest
-
-# 4. Regresyon test paketini çalıştırın
-python -m pytest tests -q
 ```
 
-**Mevcut Test Durumu:** Tüm test paketi yerel ortamda çalıştırılmış ve eksiksiz olarak geçmiştir (**122 passed**; otomatik CI/CD entegrasyonu yerine yerel pytest koşturulmaktadır).
+### B. Tam Regresyon Test Paketi
 
----
+```powershell
+python -B -m pytest tests/ -q -p no:cacheprovider
+```
+- **Doğrulanmış Durum:** **`251 passed`** (`0 failed, 0 skipped`).
 
-## 5. Çalıştırma, Eğitim ve Analiz Komutları
+### C. Canlı Simülatör ve Web Telemetri Arenası (`SEC-02` Lifespan Uyumlu)
 
-Aşağıdaki komutların tamamı geçerli proje dosyalarına dayanmakta olup doğrulanmıştır:
-
-### A. İnteraktif Simülatör ve Web Paneli
-FastAPI ve WebSockets tabanlı yerel izleme arayüzü:
 ```powershell
 python run.py --host 127.0.0.1 --port 8000
 ```
-Tarayıcıda `http://127.0.0.1:8000` adresinden canlı simülasyon adımlarını ve telemetriyi izleyebilirsiniz.
+- Tarayıcıda `http://127.0.0.1:8000` adresini açarak doğrulanmış `models/ppo_green_agent_fattree_k4.zip` paketi ile OSPF referansının eşzamanlı canlı karşılaştırmasını (Head-to-Head Arena), bağlantı yüklerini ve enerji/karbon tasarrufunu izleyebilirsiniz.
 
-### B. Fat-Tree k=4 Pilot Eğitimi (Kontrollü Smoke Test)
-Eğitim betiğinin doğrulanması için 2048 adımlık hızlı test:
-```powershell
-python scripts/train_pilot_fattree_k4.py --smoke-test
-```
-*(Tam 100K pilot eğitimi `--timesteps 100000` ile yürütülür; yeni tam eğitim başlatmadan önce onay alınmalıdır).*
+### D. Tekrarlanabilir Deney ve Ablasyon Altyapısı (`REV-08`)
 
-### C. Teşhis ve Adım Adım İnceleme (Diagnose QoS)
-PPO, OSPF ve Heuristic ajanların adım bazında darboğaz ve telemetri gecikmesini incelemek için:
 ```powershell
-python scripts/diagnose_k4_qos.py
-```
+# 1. Varsayılan güvenli Dry-Run (Deney matrisini, tohum izolasyonunu ve git SHA bilgisini doğrular)
+python -B scripts/run_rev08_experiments.py
 
-### D. Kontrollü SafeFilter ve Dinamik Headroom Deneyi
-Birebir aynı başlangıç ve RNG koşullarında SafeFilter açık/kapalı ve dinamik headroom karşılaştırması:
-```powershell
-python scripts/controlled_safefilter_experiment.py
-```
-
-### E. Checkpoint Veri Doğrulama
-Mevcut model checkpoint kayıtlarını ham JSON sonuçlarıyla doğrulamak için:
-```powershell
-python scripts/verify_checkpoint_tables.py
+# 2. Hızlı sınırlandırılmış CPU Smoke doğrulaması (Eğitim + validasyon aday seçimi)
+python -B scripts/run_rev08_experiments.py --smoke
 ```
 
 ---
 
-## 6. Deneysel Bulgular: PPO v1 vs. PPO v2 Karşılaştırması
+## 6. Doğrulanmış Unseen Test-Split Benchmark Sonuçları (`hybrid_dc`)
 
-Fat-Tree k=4 üzerinde icra edilen ilk 100K pilot (v1: normalizasyonsuz) ile ikinci kontrollü 100K pilot (v2: `VecNormalize(norm_reward=True, clip_reward=inf)` + `Monitor`) arasındaki doğrulanmış sonuçlar:
+`results/final_hybrid_dc_benchmark.json` çıktısına ait aşağıdaki sonuçlar, eğitim ve validasyon aşamalarında hiç görülmemiş **`test` bölmesi** (küresel iz indeksleri `[1876, 2207)`, test tohum aralığı `[70000, 80000)`, 4 trafik rejimi $\times$ 60 adım = **240 değerlendirme adımı**) üzerinde elde edilmiştir.
 
-### A. Değer Fonksiyonu ve Öğrenme Kararlılığı
-| Metrik | Pilot 1 (v1: VecNormalize Yok) | Pilot 2 (v2: VecNormalize + Monitor) | Açıklama |
-|---|---|---|---|
-| **Value Loss** | **$1.07 \times 10^8$ ($107,000,000$)** | **0.001 – 0.05 (Ort. ~0.01)** | Sayısal patlama önlendi, kritik ağı normalize varyansla stabilize edildi |
-| **`ep_rew_mean` Telemetrisi** | 0.0 (Kayıt açığı) | **-65K .. -239K (Gerçek getiriler)** | `Monitor` wrapper ile bölüm getirileri eksiksiz kaydedildi |
-| **Bölüm Uzunluğu** | 0.0 | **1024.0 Adım** | Bölüm takibi doğrulandı |
+### A. Doğrulanmış REV-05 Model Paketleri (`models/`)
+- **PPO (`fattree_k4`):** `models/ppo_green_agent_fattree_k4.zip` (`bundle_id = 0ea83a13270644479f2bb20d0240d294`, `pure_ppo`, `model + vecnormalize`, 30.208 adım eğitim, val-seçili checkpoint: `15.000`)
+- **PPO (Varsayılan Arena Yolu):** `models/ppo_green_agent.zip` (`bundle_id = 20d21edcb8e842ad9156a92dbbb7f0bd`, `pure_ppo`, `model + vecnormalize`)
+- **DQN (`fattree_k4`):** `models/dqn_green_agent_fattree_k4.zip` (`bundle_id = dbb227e23d3841af8705755ad54d6619`, `pure_dqn`, `model + replay_buffer`, 20.000 adım eğitim, val-seçili checkpoint: `5.000`)
+- **SDN PolicyBridge Doğrulaması:** Hem PPO hem DQN paketleri için `all_plans_verified = True` (`low_load_action = 3`, `high_load_action = 6`).
+
+### B. Toplam (Aggregate) Unseen Test Karşılaştırma Tablosu (4 Rejim, 240 Adım)
+
+| Politika / Algoritma | Ort. Güç (W) | Toplam Enerji (kWh) | OSPF'e Göre Tasarruf (%) | Karbon Tasarrufu (kg CO₂) | Ort. Gecikme (ms) | P95 Gecikme (ms) | Paket Kaybı (%) | SLA İhlali (%) | Switch Toggles | SafeFilter Override (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **OSPF (Referans)** | 3191.69 | 153.200832 | %0.00 | 0.000000 | 14.238 | 31.097 | %22.4720 | %50.41 | 0 | %0.00 |
+| **Static Heuristic** | 2989.10 | 143.490295 | %6.38 | 4.078426 | 15.342 | 35.850 | %24.4926 | %54.17 | 284 | %0.00 |
+| **Threshold** | 2947.04 | 141.462298 | %7.96 | 4.930184 | 15.038 | 35.563 | %24.5697 | %56.25 | 94 | %0.00 |
+| **PPO (Raw)** | 2989.90 | 143.535974 | %6.40 | 4.059240 | 15.137 | 35.342 | %23.8029 | %53.33 | 430 | %0.00 |
+| **PPO + SafeFilter** | 3118.77 | 149.708855 | **%2.38** | **1.466630** | **14.367** | **32.072** | **%22.6591** | **%51.25** | 164 | %71.25 |
+| **DQN (Raw)** | 3082.51 | 147.965152 | %3.57 | 2.198985 | 14.455 | 32.748 | %22.7580 | %53.33 | 96 | %0.00 |
+| **DQN + SafeFilter** | 3122.39 | 149.879775 | **%2.27** | **1.394845** | **14.361** | **32.130** | **%22.6456** | **%51.25** | 102 | %15.83 |
+
+### C. Rejim Bazlı Unseen Test Özeti (`PPO + SafeFilter` ve `DQN + SafeFilter` vs. `OSPF`)
+
+| Test Rejimi (Seed) | Politika | Ort. Güç (W) | Tasarruf (%) | Ort. Gecikme (ms) | Paket Kaybı (%) | SLA İhlali (%) | Override (%) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`Low_WebSearch`** (`70001`, 0.55x, `dctcp_web_search`) | OSPF | 3012.02 | %0.00 | 1.794 | %1.9957 | %3.33 | %0.00 |
+| | PPO + SafeFilter | 2859.13 | **%5.06** | 1.840 | %2.0410 | %5.00 | %50.00 |
+| | DQN + SafeFilter | 2861.41 | **%5.00** | 1.857 | %2.0218 | %5.00 | %35.00 |
+| **`Normal_HybridDC`** (`70002`, 1.00x, `hybrid_dc`) | OSPF | 3089.51 | %0.00 | 4.310 | %7.1417 | %50.00 | %0.00 |
+| | PPO + SafeFilter | 3032.43 | **%1.84** | 4.529 | %7.3432 | %51.67 | %78.33 |
+| | DQN + SafeFilter | 3036.80 | **%1.70** | 4.543 | %7.7620 | %51.67 | %16.67 |
+| **`Heavy_DataMining`** (`70003`, 1.65x, `vl2_data_mining`) | OSPF | 3116.01 | %0.00 | 7.768 | %15.9359 | %48.33 | %0.00 |
+| | PPO + SafeFilter | 3034.31 | **%2.62** | 8.020 | %16.4373 | %48.33 | %70.00 |
+| | DQN + SafeFilter | 3042.16 | **%2.37** | 7.967 | %15.9839 | %48.33 | %10.00 |
+| **`Burst_HybridDC`** (`70004`, 2.10x + Burst, `hybrid_dc`) | OSPF | 3549.20 | %0.00 | 43.078 | %64.8148 | %100.00 | %0.00 |
+| | PPO + SafeFilter | 3549.20 | **%0.00** | **43.078** | **%64.8148** | %100.00 | %86.67 |
+| | DQN + SafeFilter | 3549.20 | **%0.00** | **43.078** | **%64.8148** | %100.00 | %1.67 |
 
 > [!NOTE]
-> **Ölçek Uyarısı**: Pilot 1'deki `value_loss` ham birim karedir ($(r - V)^2$). Pilot 2'de ise getiri dinamik standart sapmaya bölündüğünden ($\frac{(r - V)^2}{\sigma_R^2}$) boyutsuz varyans hatasıdır; doğrudan sayısal kıyaslama yerine kararlılık mertebesi esas alınmalıdır.
-
-### B. Validasyon Rejimleri Performansı (Düzeltilmiş 20K ve 100K Checkpoint'leri)
-*(50'şer adımlık deterministik validasyon pencereleri; 20K verileri ham JSON'dan düzeltilmiştir)*:
-
-| Rejim | Checkpoint | PPO Güç (W) | PPO Tasarruf | PPO Kayıp | PPO Gecikme | PPO SLA İhlali | SafeFilter Override | OSPF Kayıp | OSPF SLA İhlali |
-|---|---|---|---|---|---|---|---|---|---|
-| **Low (0.50x)** | **20K** | 2747.7 W | %7.06 | %0.28 | 0.838 ms | %4.0 | %2.0 | %0.00 | %0.0 |
-| | **100K** | 2556.7 W | %13.52 | %0.28 | 0.852 ms | %4.0 | %8.0 | %0.00 | %0.0 |
-| **Medium (1.10x)** | **20K** | 2881.3 W | %5.88 | %2.57 | 2.397 ms | %14.0 | %36.0 | %1.48 | %8.0 |
-| | **100K** | 2766.4 W | %9.63 | %3.54 | 2.910 ms | %16.0 | %44.0 | %1.48 | %8.0 |
-| **High (1.85x)** | **20K** | 3144.5 W | %1.32 | %16.55 | 9.945 ms | %60.0 | %80.0 | %16.62 | %62.0 |
-| | **100K** | 3138.8 W | %1.50 | %16.55 | 9.945 ms | %60.0 | %76.0 | %16.62 | %62.0 |
-| **Burst (2.50x)** | **20K & 100K** | 3751.3 W | %0.00 | %84.06 | 76.519 ms | %100.0 | %100.0 | %84.06 | %100.0 |
+> **Analitik Bulgular:**
+> - **Güvenli Enerji Konsolidasyonu:** Kural tabanlı `Static Heuristic` ve `Threshold` ajanları kontrolsüz anahtar kapattıkları için toplam paket kaybını `%24.49–%24.57` ve SLA ihlalini `%54.17–%56.25` seviyesine yükseltirken; **`PPO + SafeFilter`** ve **`DQN + SafeFilter`** politikaları gecikmeyi (`14.36 ms` vs OSPF `14.24 ms`) ve paket kaybını (`%22.65` vs OSPF `%22.47`) OSPF referans çizgisinde tutarak düşük yükte **`%5.00–%5.06`**, genel ortalamada **`%2.27–%2.38`** net enerji tasarrufu sağlamıştır.
+> - **Burst Anında Sıfır Ek Kayıp:** `Burst_HybridDC` (2.10x yoğunluk + ani sıçrama) rejiminde `PPO + SafeFilter` ve `DQN + SafeFilter`, tüm omurga çekirdeklerini tam kapasiteye açarak OSPF ile birebir aynı gecikme (`43.078 ms`) ve paket kaybı (`%64.8148`) değerini yakalamış, **sıfır ek paket kaybı** üretmiştir.
 
 ---
 
-## 7. Kontrollü QoS Kök Neden ve İyileştirme Deneyleri (Pilot v3 Temeli)
+## 7. Akademik Sınırlar ve Bilinen Kısıtlar
 
-`REVISION_LOG.md` Bölüm 15 kapsamında gerçekleştirilen çevrimdışı ve kontrollü testlerin bulguları aşağıda özetlenmiştir:
-
-### A. SafeFilter Zamanlama ve Kredi Ataması Maskelemesi
-- **1-Adım Telemetri Gecikmesi**: SafeFilter güvenlik projeksiyonunu $t-1$ anının telemetrisi üzerinden yapar. Ani trafik artışlarında (örneğin Adım 0'daki 514 Mbps'den Adım 1'deki 3090 Mbps'ye %600 sıçrama), SafeFilter 1 core'u güvenli sanarak onaylar ve omurgada %29.53 kayıp meydana gelir.
-- **Öğrenme Maskelemesi**: Yüksek yükte PPO riskli 1-core seçtiğinde SafeFilter eylemi 4-core'a yükseltirse, ağ kurtulur ve PPO'ya filtrelenmiş güvenli durumun ödülü döner (~ -0.86). PPO riskli eylemi için cezalandırılmadığı için SafeFilter'a yaslanmayı öğrenir.
-
-### B. Dinamik Headroom Ampirik Testi (50 Adımlık Medium Dizisi, Seed 60002)
-Geleceğe dair hiçbir veri sızıntısı olmaksızın, yalnızca geçmiş telemetri türevine ($t-1$ ile $t-2$ farkı) dayalı dinamik headroom ($h_{\text{dyn}}$) eğitimsiz olarak test edilmiştir:
-
-| Metrik | Sabit Headroom (1.20x) | Dinamik Headroom (Türev Tabanlı) | Değişim / Etki |
-|---|---|---|---|
-| **Ortalama Paket Kaybı** | **%3.54** | **%3.46** | **-0.08 puan iyileşme** |
-| **Ortalama Gecikme** | **2.937 ms** | **2.832 ms** | **-0.105 ms iyileşme** |
-| **SLA İhlal Oranı** | %16.0 | %16.0 | Değişmedi (Kenar/Host darboğazı) |
-| **SafeFilter Override Oranı** | %42.0 | %46.0 | +4.0 puan (Daha proaktif koruma) |
-| **Ortalama Güç Tüketimi** | 2747.3 W | 2779.6 W | **+32.3 W (%1.1 ek güç maliyeti)** |
-
-### C. Override Cezası Seçenekleri (0.0, -2.0, -5.0)
-SafeFilter müdahale ettiğinde PPO'ya override cezası verilmesi seçeneği kod seviyesinde doğrulanmıştır:
-- **Ağırlık 0.0 (Temel)**: Net Ödül = -0.8577 (Ceza yok).
-- **Ağırlık 2.0 (-2 Ceza)**: Net Ödül = -2.8577 ($\Delta = -2.0$).
-- **Ağırlık 5.0 (-5 Ceza)**: Net Ödül = -5.8577 ($\Delta = -5.0$).
-
-> [!WARNING]
-> **Önemli Kapsam ve Kısıtlama Uyarısı**:
-> - **Yalnızca 50 Adımlık Tek Validasyon Senaryosu**: Yukarıdaki dinamik headroom kazanımları (%0.08 kayıp ve 0.105 ms gecikme düşüşü), yalnızca tek bir 50 adımlık Medium yük validasyon dizisine (Seed 60002) aittir. Diğer trafik rejimlerine veya genelleştirilmiş ağ durumlarına doğrudan genellenemez.
-> - **Çevrimdışı ve Eğitimsiz Simülasyon**: Bu iyileştirmeler mevcut PPO v2 checkpoint'i (100K) üzerinde çevrimdışı test edilmiştir. **PPO v3 eğitimiyle uçtan uca değerlendirilmemiştir; eğitimsiz ortamda dinamik headroom'un öğrenme kararlılığı ve politika yakınsaması sağladığı iddia edilemez.**
-
-### D. PPO v3 Öncesi Denetim ve Değerlendirme Altyapısı Düzeltmeleri
-
-PPO v3 eğitimine hazırlık sürecinde deneysel altyapı ve metrik tutarlılığı güçlendirilmiştir:
-- **SLA İhlal Eşiği Uyumu**: Değerlendirme betiklerindeki ortam sözleşmesinden 100 kat daha katı olan yapay `1e-4` (%0.01) paket kaybı kontrolü kaldırılmış; `GreenNetworkEnv` sınıfının resmi SLA tanımı olan `s_info["sla_violation"]` (paket kaybı > %1.0 veya ortalama gecikme > 3.5 ms) tüm değerlendirme akışlarına doğrudan bağlanmıştır.
-- **Aktif VecNormalize Değerlendirme Entegrasyonu**: Checkpoint'lerle birlikte kaydedilen `VecNormalize` istatistiklerinin (`vec_norm.normalize_obs(obs)`) politika çıkarımında dondurulmuş (`training=False, norm_reward=False`) olarak fiilen uygulanması sağlanmış; simülatörün ham Gymnasium fiziksel telemetrisi (enerji, gecikme, paket kaybı) bozulmadan korunmuştur.
-- **Eğitim Tohum Havuzu İzolasyonu**: `src/env/green_network_env.py` içinde `TRAIN_SEED_LIMIT = 50_000` olarak sabitlenerek eğitim rastlantısallığı `[0, 50000)` aralığına kilitlenmiş; sabit validasyon (`60001..60004`) ve test (`70001..70004`) rejimleriyle herhangi bir veri/tohum sızıntısı kesin olarak engellenmiştir.
+1. **Analitik Güç ve Karbon Simülasyonu:** Tüm güç (W), enerji (kWh), geçiş enerjisi (`350 J` şasi uyanma, `2 J` port uyanma) ve karbon (`420 gCO₂/kWh`) değerleri IEEE 802.3az EEE/LPI ve hızlı bekleme (8W standby) literatür varsayımlarına dayalı analitik çıktılardır; fiziksel donanım wattmetresiyle ölçülmemiştir.
+2. **Ağır Kuyruklu Fil Akışlarında Kenar Kapasite Doyumu:** Ağır kuyruklu veri merkezi CDF'lerinde (`DCTCP`, `VL2`) aynı 1 Gbps kenar/sunucu bağlantısına çakışan kalıcı fil akışları, tüm omurga çekirdekleri açıkken dahi (OSPF referansında `Low_WebSearch` içinde `%1.9957`, `Burst_HybridDC` içinde `%64.8148` kayıp) fiziksel erişim portu doyumu yaratır. Bu kayıp omurga uyutma kararlarından bağımsız fiziksel kapasite sınırıdır.
+3. **Eğitim Bütçesi ve Ölçekleme:** Mevcut doğrulanmış paketler yerel CPU üzerinde (`fattree_k4`, PPO `30.208` adım, DQN `20.000` adım) yakınsatılmıştır. `fattree_k6` ve `nsfnet` topolojileri ortam, yönlendirme ve test paketinde tam doğrulanmış olup uzun süreli üretim eğitimleri `scripts/run_rev08_experiments.py` protokolüyle yürütülmeye hazırdır.
 
 ---
 
-## 8. Akademik Sınırlar ve Bilinen Kısıtlar
+## 8. Teknik Revizyon Günlüğü ve Mimari Dokümantasyon
 
-1. **Donanım Doğrulaması Yoktur**: Güç modeli (IEEE 802.3az EEE/LPI, 12W aktif, 1W LPI, 0W uyku) analitik bir simülasyondur; fiziksel wattmetre veya gerçek anahtar donanımında ölçülmemiştir.
-2. **Genel `best_model.zip` Bulunmamaktadır**: Projenin katı güvenlik kriterleri (`overall_loss <= 1.5%`, `burst_loss <= 2.5%`, `overall_sla <= 5.0%`) aşırı yük stres testleri nedeniyle karşılanamadığından hiçbir checkpoint yanıltıcı şekilde en iyi model olarak kopyalanmamıştır (`best_checkpoint_step = null`).
-3. **Burst ve High Rejimlerinde Fiziksel Aşırı Yük**: Fat-Tree k=4 topolojisinin toplam omurga kapasitesi 16 Gbps'dir. Burst senaryosunda (intensity 2.50) üretilen talep 20–40 Gbps seviyesine çıktığından, %84.06'lık kayıp fiziksel bir kaçınılmazlıktır.
-4. **OSPF Referansında da SLA İhlali Mevcuttur**: OSPF tüm çekirdekleri sürekli açık tutmasına rağmen, Medium rejiminde sentetik akışların aynı 1 Gbps kenar/host portuna yığılması nedeniyle **%1.48 paket kaybı ve %8.0 SLA ihlali** üretmektedir. Bu kayıp yönlendirme politikasından bağımsız kenar kapasite kısıtıdır.
-5. **Ödül Karşılaştırması Uyarısı**: `controlled_safefilter_experiment.py` veya `REVISION_LOG.md` içindeki farklı başlangıç koşullarına veya adımlarına ait yaklaşık ödül değerleri tek bir homojen deneyin doğrudan çıktısı olarak yorumlanmamalıdır; adım bağlamı dikkate alınmalıdır.
+- 🔗 **[ARCHITECTURE.md — Modüler Sistem, SDN ve Güvenlik Mimarisi](ARCHITECTURE.md)**
+- 🔗 **[REVISION_LOG.md — Ayrıntılı Teknik Revizyon ve Deney Geçmişi](REVISION_LOG.md)**
 
----
-
-## 9. Teknik Revizyon Günlüğü
-
-Projenin tüm deneysel kronolojisi, matematiksel hata düzeltmeleri ve kök neden analizleri aşağıdaki teknik günlükte kayıt altına alınmıştır:
-
-🔗 **[REVISION_LOG.md — Teknik Revizyon ve Deney Geçmişi](REVISION_LOG.md)**
-
-Öne çıkan son bölümler:
-- **Bölüm 13**: Fat-Tree k=4 PPO v2 İkinci Pilot Eğitimi (VecNormalize, Monitor entegrasyonu, value loss stabilizasyonu).
-- **Bölüm 14**: Fat-Tree k=4 PPO v2 QoS Bozulması Kök Neden Analizi (Telemetri gecikmesi, kenar darboğazı, switch toggles doğrulaması).
-- **Bölüm 15**: Fat-Tree k=4 QoS Kök Neden Doğrulaması ve İyileştirme Deneyleri (Kontrollü SafeFilter ON/OFF, dinamik headroom ampirik testi, override cezası seçenekleri ve Pilot v3 temeli).
-- **Bölüm 16**: PPO v3 Öncesi Kod Denetimi, Değerlendirme ve Veri İzolasyonu Düzeltmeleri (SLA eşik uyumu, VecNormalize aktif değerlendirme entegrasyonu, SafeFilter telemetri standardizasyonu, arıza zamanlaması düzeltmesi ve [0, 50000) eğitim tohum havuzu izolasyonu).
+Son tamamlanan revizyon kilometre taşları:
+- **REV-05 (`024-A/B/C`):** SHA-256 doğrulamalı multi-file checkpoint bundle altyapısı, politika kökeni (`policy_origin`) koruması, RNG izolasyonu (`RL-06`) ve Fat-Tree `k=4` omurga israf cezası (`RL-08` / `C9`) düzeltmeleri.
+- **REV-06 (`RL-05` & `BLOCKER-3` Kapanışı):** Nedensel `SafeFilter` zamanlama hizalaması ve standart override telemetrisi.
+- **REV-07 & Paket B1 (`CC-01..CC-06` & `BLOCKER-4` Kapanışı):** Modüler `FlowRoutingEngine` / `GreenRewardEngine` ayrıştırması, eski SNDlib Abilene kalıntılarının temizlenmesi ve tüm hiperparametrelerin merkezi `config.json` (`src/config.py`) dosyasına bağlanması.
+- **Paket B2 & Adım 1 (`RL-01` & `RL-07` Kapanışı):** Ampirik `hybrid_dc` trafik yükleyicisi, sızıntısız `embargo_steps=4` bölme izolasyonu, doğrulanmış PPO/DQN REV-05 model paketlerinin eğitimi, `PolicyBridge` ve canlı ASGI web arenası doğrulaması (`251/251` pytest).
 
 ---
 
-## 10. Proje Dizin Yapısı
+## 9. Proje Dizin Yapısı
 
 ```text
 GreenNet-RL/
+├── config.json                        # Merkezi güç, ortam, ödül, SafeFilter, RL ve split yapılandırması
+├── run.py                             # Canlı simülatör ve FastAPI web sunucusu giriş noktası
+├── requirements.txt                   # Python paket bağımlılıkları
+├── README.md                          # Ana proje, kurulum ve doğrulanmış benchmark dokümanı
+├── ARCHITECTURE.md                    # Modüler yazılım, SDN ve güvenlik mimarisi
+├── REVISION_LOG.md                    # Kronolojik mühendislik ve deney kayıt günlüğü
 ├── src/
-│   ├── env/
-│   │   ├── green_network_env.py       # Gymnasium ağ simülasyon ortamı & ödül motoru
-│   │   └── safety_filter.py           # Kural tabanlı SLA ve doluluk güvenlik filtresi
+│   ├── config.py                      # mtime-duyarlı merkezi config.json yükleyici ve doğrulayıcı
+│   ├── metrics.py                     # Birleşik enerji, karbon ve trafik ağırlıklı QoS metrik motoru
+│   ├── data/
+│   │   ├── dc_traffic_loader.py       # DCTCP/VL2/FB_Hadoop CDF, Alibaba küme izi ve embargo split yükleyici
+│   │   └── __init__.py
 │   ├── network/
-│   │   ├── topology.py                # FatTree (k=4, k=6), Abilene ve NSFNET modelleri
-│   │   ├── power_model.py             # EEE/LPI, şasi uyku ve geçiş enerjisi modeli
-│   │   └── traffic.py                 # Sentetik trafik üretici (Diurnal, Pareto, Burst)
+│   │   ├── topology.py                # FatTree (k=4, k=6), NSFNET ve merkezi TopologyFactory
+│   │   ├── traffic.py                 # Sentetik ve hybrid_dc trafik/yerellik üreticisi
+│   │   └── power_model.py             # 8W hızlı bekleme, 350J uyanma, IEEE 802.3az EEE/LPI güç modeli
+│   ├── env/
+│   │   ├── green_network_env.py       # Gymnasium MDP ortamı ve nedensel SafeFilter entegrasyonu
+│   │   ├── routing_engine.py          # FlowRoutingEngine (ECMP yönlendirme, darboğaz ve gecikme hesabı)
+│   │   └── reward_engine.py           # GreenRewardEngine (çok amaçlı ödül ve ceza ayrıştırması)
 │   ├── agents/
-│   │   ├── rl_agent.py                # Stable-Baselines3 PPO & DQN sarıcıları
-│   │   └── baselines.py               # OSPF/ECMP, Static Diurnal ve Threshold ajanları
+│   │   ├── checkpoint_bundle.py       # REV-05 SHA-256 doğrulamalı atomik model paketi yöneticisi
+│   │   ├── rl_agent.py                # GreenRLAgent (PPO/DQN, GreenDCNFeaturesExtractor, provenance)
+│   │   ├── hybrid_dc_pipeline.py      # Sızıntısız hybrid_dc eğitim, val seçimi ve unseen test hattı
+│   │   ├── safety.py                  # SafeAgent sarmalayıcısı ve güvenlik telemetrisi
+│   │   ├── baselines.py               # OSPF, StaticHeuristic ve ThresholdLoad referans ajanları
+│   │   ├── live_trainer.py            # Canlı eğitim ve kilit korumalı durum yöneticisi
+│   │   └── evaluate.py                # İstatistiksel güven aralığı ve karşılaştırma yardımcıları
+│   ├── sdn/
+│   │   ├── policy_bridge.py           # Doğrulanmış RL paketlerinden saf Python OpenFlow plan üretici
+│   │   ├── controller.py              # Ryu / OpenFlow 1.3 uyumlu yeşil SDN denetleyici
+│   │   └── mininet_exporter.py        # Mininet topoloji ve test betiği dışa aktarıcısı
 │   └── web/
-│       ├── server.py                  # FastAPI & WebSocket telemetri sunucusu
-│       └── static/                    # Simülasyon izleme web arayüzü
+│       ├── server.py                  # SEC-02 lifespan, kilit ve geri-alma korumalı FastAPI sunucusu
+│       └── static/                    # Canlı Head-to-Head Arena arayüzü (index.html, app.js, styles.css)
 ├── scripts/
-│   ├── train_pilot_fattree_k4.py      # Fat-Tree k=4 PPO eğitim ve validasyon betiği
-│   ├── train_pilot_abilene.py         # SNDlib Abilene PPO pilot eğitimi
-│   ├── diagnose_k4_qos.py             # Checkpoint ve adım bazında QoS teşhis betiği
-│   ├── controlled_safefilter_experiment.py # Kontrollü SafeFilter & dinamik headroom testi
-│   ├── verify_checkpoint_tables.py    # Checkpoint JSON doğrulama yardımcısı
-│   └── benchmark_ppo_device.py        # CPU vs. GPU eğitim hız karşılaştırması
-├── tests/
-│   ├── test_qos.py                    # QoS, telemetri gecikmesi ve headroom testleri
-│   ├── test_action_mapping.py         # Topoloji ve eylem haritalama testleri
-│   ├── test_telemetry_normalization.py# VecNormalize ve Monitor regresyon testleri
-│   └── test_energy.py                 # Güç ve geçiş enerjisi modelleri testleri
-├── models/                            # Checkpoint ve normalizasyon dosyaları (Gitignore)
-├── results/                           # Doğrulanmış deney sonuçları (JSON)
-├── data/                              # SNDlib Abilene veri seti (Gitignore)
-├── run.py                             # Ana simülatör ve web sunucu başlatıcı
-├── requirements.txt                   # Proje bağımlılıkları
-├── REVISION_LOG.md                    # Ayrıntılı teknik revizyon ve deney günlüğü
-└── README.md                          # Proje ana tanıtım ve araştırma dokümanı
+│   ├── run_rev08_experiments.py       # REV-08 tekrarlanabilir deney ve ablasyon çalıştırıcısı
+│   ├── train_pilot_fattree_k4.py      # Fat-Tree k=4 kontrollü pilot eğitim betiği
+│   ├── benchmark.py                   # Topoloji ve politika karşılaştırma betiği
+│   └── benchmark_k6.py                # Fat-Tree k=6 ölçekleme benchmark betiği
+├── tests/                             # 251 birim, entegrasyon, güvenlik ve regresyon testi
+├── models/                            # SHA-256 doğrulamalı REV-05 PPO/DQN paketleri ve metadata JSON'ları
+└── results/
+    └── final_hybrid_dc_benchmark.json # Sızıntısız unseen test-split resmi benchmark sonuçları
 ```
 
 ---
 
-## 11. Geliştirme Yol Haritası
+## 10. Lisans ve Atıf
 
-```mermaid
-timeline
-    title GreenNet-RL Araştırma ve Geliştirme Süreci
-    19 Ekim 2026 : SNDlib Abilene Veri Entegrasyonu : Kronolojik Train-Val-Test bölmesi : Ağ topolojisi ve gerçek veri hattı
-    23 Ekim 2026 : Abilene 100K Pilot ve Kök Neden : Router uyku kısıtları : Fat-Tree k=4 PPO v1 İlk Pilot (Value loss 1.07e8)
-    24 Ekim 2026 : Fat-Tree k=4 PPO v2 Pilot : VecNormalize ve Monitor ile stabilizasyon : QoS kök neden analizi ve çevrimdışı dinamik headroom testleri
-    Gelecek Aşama : Pilot v3 Deneyi : Dinamik headroom ve override cezası ile uçtan uca PPO eğitimi : Fat-Tree k=6 ölçekleme analizi
-```
-
----
-
-## Lisans ve Atıf
-
-Bu proje akademik araştırma ve eğitim amaçlı bir açık kaynak prototipidir. Kod tabanı araştırma ve eğitim amaçlı incelemeye açıktır. SNDlib Abilene ağ topolojisi ve trafik matrisleri Yin Zhang ve Zuse Institute Berlin (ZIB) SNDlib veri kullanım ve atıf koşullarına tabidir.
+Bu proje akademik araştırma ve eğitim amaçlı geliştirilmiş bir açık kaynak yeşil ağ optimizasyonu prototipidir. Ampirik akış boyutu dağılımları yayımlanmış veri merkezi trafik literatürüne (Alizadeh et al. DCTCP, Greenberg et al. VL2, Roy et al. Facebook Data Center Network) ve Alibaba küme iş yükü zarf istatistiklerine dayanmaktadır.

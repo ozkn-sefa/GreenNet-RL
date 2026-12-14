@@ -1186,3 +1186,65 @@ python -m pytest tests -q
 # 130 passed in 24.78s
 ```
 Tüm 130 test başarıyla yeşil geçmiştir.
+
+---
+
+## 18. Paket B1: CLI İçe Aktarma Düzeltmesi, Eski SNDlib Abilene Temizliği (`BLOCKER-4` Kapanışı) ve Merkezi `config.json` Entegrasyonu (`CC-06` Kapanışı)
+
+### 1. Kapsam ve Yapılan Değişiklikler
+- **`scripts/run_rev08_experiments.py` CLI `sys.path` Koruması:** Depo kök dizini (`Path(__file__).resolve().parents[1]`) `from src...` içe aktarmalarından önce `sys.path` başına eklenerek betiğin harici `PYTHONPATH=.` tanımına ihtiyaç duymadan doğrudan çalıştırılması sağlandı.
+- **Eski SNDlib Abilene Kalıntılarının Temizlenmesi (`BLOCKER-4` Kapatıldı):**
+  - `src/data/abilene_loader.py`, `tests/test_abilene_loader.py`, `tests/test_abilene_integrity.py` ve `tests/test_abilene_regression.py` kaldırıldı.
+  - `src/network/topology.py`, `src/env/green_network_env.py`, `src/agents/live_trainer.py`, `src/web/server.py`, `src/data/__init__.py` ve `scripts/run_rev08_experiments.py` içindeki eski Abilene dalları temizlenirken `fattree_k4`, `fattree_k6` ve `nsfnet` topolojileri eksiksiz korundu.
+- **Merkezi `config.json` ve `src/config.py` Uyumlaması (`CC-06` Kapatıldı):**
+  - Fiziksel güç modeli (`switch_sleep_power_w = 8.0 W`, `wakeup_energy_penalty_j = 350.0 J`, `wakeup_latency_s = 2.5 s`, `wakeup_sync_delay_ms = 0.45 ms`, `wakeup_capacity_factor = 0.90`), ortam sabitleri, ödül katsayıları, `SafeFilter` eşikleri, PPO/DQN hiperparametreleri ve veri bölmesi sınırları (`splits`) merkezi `config.json` dosyasında birleştirildi.
+  - `src/config.py` (`mtime` duyarlı dinamik yükleyici) üzerinden `power_model.py`, `metrics.py`, `green_network_env.py`, `reward_engine.py`, `rl_agent.py` ve `safety.py` modüllerine bağlandı.
+
+### 2. Doğrulama Sonucu
+- Tam depo regresyon testi (`python -B -m pytest tests/ -q -p no:cacheprovider`): **`239 passed, 0 failed, 0 skipped`**.
+
+---
+
+## 19. Paket B2: Ampirik Veri Merkezi Trafiği (`hybrid_dc`), Nedensel Eğim (`RL-05`) ve Eğitim/Değerlendirme Hattı (`RL-01` Kapanışı)
+
+### 1. Kapsam ve Yapılan Değişiklikler
+- **Ampirik Veri Merkezi Trafik Yükleyicisi (`src/data/dc_traffic_loader.py`, `src/data/__init__.py`):**
+  - Yayımlanmış ağır kuyruklu veri merkezi akış boyutu CDF'leri (`DCTCP_CDF`, `VL2_CDF`, `FB_Hadoop_CDF`) ve Alibaba (`pai_jobs`) tarzı günlük/burst küme yük zarfları sıfır dış ağ indirmesiyle entegre edildi.
+  - `config.json` (`splits`) üzerinden kronolojik `%70 Train / %15 Val / %15 Test` bölmesi, sınırlar arası **`embargo_steps = 4`** tamponu ve kesişimsiz tohum aralıkları (`train: [0, 50000)`, `val: [60000, 70000)`, `test: [70000, 80000)`) zorunlu kılındı.
+- **Ortam Entegrasyonu ve Nedensellik (`src/network/traffic.py`, `src/env/green_network_env.py`):**
+  - `traffic_source="hybrid_dc"` modu, çok adımlı kalıcı fil akışları ve Fat-Tree kabin/pod yerelliği mevcut sentetik topoloji davranışlarını bozmadan devreye alındı.
+  - `diurnal_slope` (yük eğimi) hesabı yalnızca geçmiş adımlara (`t` ve `t-1`) kilitlenerek gelecekteki `t+1` adımından veri sızıntısı engellendi (`RL-05`).
+- **Hybrid DC Eğitim ve Benchmark Hattı (`src/agents/hybrid_dc_pipeline.py`):**
+  - Sızıntısız eğitim, yalnızca `val` bölmesiyle aday model seçimi, REV-05 SHA-256 paket kaydı (`save_sb3_bundle` / `verify_bundle`) ve saf Python `PolicyBridge` uyumluluk kontrolü eklendi.
+- **Yeni Test Paketleri:** `tests/test_dc_hybrid_traffic.py` ve `tests/test_hybrid_dc_step2.py` (12 yeni birim ve entegrasyon testi).
+
+### 2. Doğrulama Sonucu
+- Tam depo regresyon testi (`python -B -m pytest tests/ -q -p no:cacheprovider`): **`251 passed, 0 failed, 0 skipped`** (`RL-01` kapatıldı).
+
+---
+
+## 20. Adım 1: Doğrulanmış REV-05 PPO/DQN Paket Eğitimi (`RL-07` Kapanışı), Unseen Test-Split Benchmark ve Canlı ASGI Arena Doğrulaması
+
+### 1. Sıfırdan Eğitim ve Yükseltilen SHA-256 Paketler (`models/`)
+`fattree_k4` topolojisi ve `hybrid_dc` (`DCTCP_CDF` + `pai_jobs` 2.207 dilimlik iz: `train=1539`, `val=329`, `test=331`, `embargo_steps=4`) ortamında CPU (`PyTorch 2.15.0+cpu`) üzerinde yeni REV-05 paketleri eğitilip doğrulandı:
+- **`models/ppo_green_agent_fattree_k4.zip`:** `bundle_id = 0ea83a13270644479f2bb20d0240d294` (`pure_ppo`, `model + vecnormalize`, 30.208 adım eğitim, `val` seçili adım: `15.000`, süre: `162.83 s`).
+- **`models/ppo_green_agent.zip`:** `bundle_id = 20d21edcb8e842ad9156a92dbbb7f0bd` (`pure_ppo`, `model + vecnormalize`, varsayılan arena paketi).
+- **`models/dqn_green_agent_fattree_k4.zip`:** `bundle_id = dbb227e23d3841af8705755ad54d6619` (`pure_dqn`, `model + replay_buffer`, 20.000 adım eğitim, `val` seçili adım: `5.000`, süre: `115.46 s`).
+- **SDN `PolicyBridge` Doğrulaması:** Her iki algoritma için `all_plans_verified = True` (`low_load_action = 3`, `high_load_action = 6`).
+
+### 2. Unseen `test` Bölmesi Benchmark Özeti (`results/final_hybrid_dc_benchmark.json`)
+Hiç görülmemiş `test` bölmesi (küresel indeksler `[1876, 2207)`, tohumlar `70001..70004`, 4 rejim $\times$ 60 adım = 240 adım) üzerindeki toplam sonuçlar:
+
+| Politika | Ort. Güç (W) | Toplam Enerji (kWh) | OSPF'e Göre Tasarruf (%) | Ort. Gecikme (ms) | P95 Gecikme (ms) | Paket Kaybı (%) | SLA İhlali (%) | Override (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **OSPF** | 3191.69 | 153.200832 | %0.00 | 14.238 | 31.097 | %22.4720 | %50.41 | %0.00 |
+| **Static Heuristic** | 2989.10 | 143.490295 | %6.38 | 15.342 | 35.850 | %24.4926 | %54.17 | %0.00 |
+| **Threshold** | 2947.04 | 141.462298 | %7.96 | 15.038 | 35.563 | %24.5697 | %56.25 | %0.00 |
+| **PPO (Raw)** | 2989.90 | 143.535974 | %6.40 | 15.137 | 35.342 | %23.8029 | %53.33 | %0.00 |
+| **PPO + SafeFilter** | 3118.77 | 149.708855 | **%2.38** | **14.367** | **32.072** | **%22.6591** | **%51.25** | %71.25 |
+| **DQN (Raw)** | 3082.51 | 147.965152 | %3.57 | 14.455 | 32.748 | %22.7580 | %53.33 | %0.00 |
+| **DQN + SafeFilter** | 3122.39 | 149.879775 | **%2.27** | **14.361** | **32.130** | **%22.6456** | **%51.25** | %15.83 |
+
+### 3. Canlı Web Arenası ve Regresyon Doğrulaması
+- **FastAPI ASGI Lifespan Kontrolü (`src/web/server.py`):** Başlangıçta yeni doğrulanmış PPO paketinin otomatik yüklendiği (`rl_policy_loaded = True`, `active_policy_type = "PPO"`, `policy_origin = "pure_ppo"`), canlı arena adımında gerçek tasarruf metrikleri döndürdüğü ve kapanışta sıfır sızan iş parçacığı bıraktığı doğrulandı (`RL-07` kapatıldı).
+- **Hedefli ve Tam Regresyon Durumu:** Hedefli güvenlik/paket testleri (`73 passed`) ve tam depo regresyon paketi (**`251 passed, 0 failed, 0 skipped`**) eksiksiz yeşil durumdadır.
