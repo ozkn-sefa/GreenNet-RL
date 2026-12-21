@@ -2,18 +2,18 @@
   "action_space_n": 8,
   "algo": "PPO",
   "bundle": {
-    "bundle_id": "0ea83a13270644479f2bb20d0240d294",
+    "bundle_id": "801e46302aaf48998c4d281cfee3da49",
     "components": {
       "model": {
-        "bytes": 615636,
-        "sha256": "71a5d9a815a2f9d9ecc026582c80b4763c3511578a70666f47ca80d2bfd2e9d9"
+        "bytes": 615645,
+        "sha256": "0d6cc88b61f741768147c3a91ded482cf2fd096cc7465512bbf6fe6f6bd5c201"
       },
       "vecnormalize": {
         "bytes": 2163,
-        "sha256": "ea3a827bb7b867ce43427aa7b20c42e6e17f68076f5865abefd21050c0602fe0"
+        "sha256": "0c90fa4a5cdbb328d0163e82731f6d4f2880f5f7dcda0beae938f47586c7a59b"
       }
     },
-    "created_utc": "2026-12-14T10:02:57.931466+00:00",
+    "created_utc": "2026-12-21T12:09:20.556436+00:00",
     "schema_version": 1
   },
   "gamma": 0.98,
@@ -22,14 +22,14 @@
   "learning_rate": 0.0003,
   "norm_obs": false,
   "norm_reward": true,
-  "num_timesteps": 15000,
+  "num_timesteps": 30208,
   "observation_space_shape": [
     55
   ],
   "policy_origin": "pure_ppo",
   "promoted_from": {
-    "bundle_id": "2e249da25ea64a14950492511eb45811",
-    "source": "ppo_hybrid_dc_fattree_k4.zip"
+    "bundle_id": "9354bd9c91c44f3bbce4d1ff2bcb5866",
+    "source": "ppo_k4_30k.zip"
   },
   "reward_cfg": {
     "congestion": 1.0,
