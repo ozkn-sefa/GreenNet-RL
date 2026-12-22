@@ -100,37 +100,34 @@ class TrafficGenerator:
         is_burst = self.burst_mode or stochastic_burst
 
         if host_count > 16:
-            # Calibrated Fat-Tree k=6 Data Center Demand Curve (0 - 3800 Mbps physical capacity)
-            # Gentle ±10% natural wave around the selected intensity so manual presets (35%, 85%, 145%)
-            # stay true to their regime instead of being distorted 4x by the 120-step clock.
+            # Calibrated Fat-Tree k=6 Data Center Demand Curve (scales cleanly with link_capacity_mbps via flow_scale)
             natural_wave = 1.0 + 0.10 * float(np.sin(self.current_step * 0.45))
             if self.burst_mode:
-                # Dynamic multi-step burst wave: surges across 7-core, 8-core, and 9-core regimes
-                # (~1500 Mbps -> ~2300 Mbps -> ~3400 Mbps) so the AI dynamically scales 7 <-> 8 <-> 9 cores!
-                burst_osc = 0.5 * (1.0 + float(np.sin(self.current_step * 0.85)))  # 0.0 to 1.0
+                burst_osc = 0.5 * (1.0 + float(np.sin(self.current_step * 0.85)))
                 base_burst_mbps = 750.0 + float(self.traffic_intensity) * 950.0
                 target_total_mbps = min(3550.0, base_burst_mbps + burst_osc * 1450.0)
             else:
-                # Smooth mapping from traffic_intensity (0.20 .. 2.50) to DCN demand (45 .. 3400 Mbps)
                 inten = float(self.traffic_intensity)
                 if inten <= 0.26:
-                    base_mbps = 48.0 * (inten / 0.22)          # ~48 Mbps  -> 1 Core
+                    base_mbps = 48.0 * (inten / 0.22)
                 elif inten <= 0.42:
-                    base_mbps = 115.0 * (inten / 0.35)         # ~115 Mbps -> 2 Cores (Gece %35)
+                    base_mbps = 115.0 * (inten / 0.35)
                 elif inten <= 0.68:
-                    base_mbps = 235.0 * (inten / 0.55)         # ~235 Mbps -> 3 Cores
+                    base_mbps = 235.0 * (inten / 0.55)
                 elif inten <= 0.98:
-                    base_mbps = 490.0 * (inten / 0.85)         # ~490 Mbps -> 4 Cores (Normal %85)
+                    base_mbps = 490.0 * (inten / 0.85)
                 elif inten <= 1.28:
-                    base_mbps = 880.0 * (inten / 1.15)         # ~880 Mbps -> 6 Cores
+                    base_mbps = 880.0 * (inten / 1.15)
                 elif inten <= 1.65:
-                    base_mbps = 1480.0 * (inten / 1.45)        # ~1480 Mbps -> 7 Cores (Yoğun %145)
+                    base_mbps = 1480.0 * (inten / 1.45)
                 elif inten <= 2.05:
-                    base_mbps = 2250.0 * (inten / 1.85)        # ~2250 Mbps -> 8 Cores
+                    base_mbps = 2250.0 * (inten / 1.85)
                 else:
-                    base_mbps = min(3550.0, 3200.0 * (inten / 2.40))  # ~3200 Mbps -> 9 Cores
+                    base_mbps = min(3550.0, 3200.0 * (inten / 2.40))
                 target_total_mbps = base_mbps * natural_wave
 
+            flow_scale = max(1e-6, float(self.base_demand_mbps) / 80.0)
+            target_total_mbps *= flow_scale
             base_flows = max(12, int(round(host_count * 0.40)))
             eff_inten = 1.85 if self.burst_mode else float(self.traffic_intensity)
             target_flow_count = int(np.clip(round(base_flows * (eff_inten ** 0.70)), 10, 42))
@@ -149,6 +146,10 @@ class TrafficGenerator:
         dst_counts: Dict[str, int] = {}
         max_flows_per_host = max(2, int(np.ceil(target_flow_count / max(1, host_count / 2))))
 
+        flow_scale = max(1e-6, float(self.base_demand_mbps) / 80.0)
+        min_flow_mbps = 5.0 * flow_scale
+        max_flow_mbps = 950.0 * flow_scale
+
         # Carry over multi-step persistent flows for realistic temporal autocorrelation (k=6 DCN)
         if host_count > 16 and self._active_persistent_flows:
             scale_ratio = multiplier / max(0.05, self._last_multiplier)
@@ -157,7 +158,7 @@ class TrafficGenerator:
                 if len(demands) >= max_carry:
                     break
                 if pf.duration_steps > 1 and (pf.src, pf.dst) not in selected_pairs:
-                    new_mbps = float(np.clip(pf.demand_mbps * scale_ratio, 5.0, 950.0))
+                    new_mbps = float(np.clip(pf.demand_mbps * scale_ratio, min_flow_mbps, max_flow_mbps))
                     carried = FlowDemand(
                         flow_id=pf.flow_id,
                         src=pf.src,
@@ -195,15 +196,15 @@ class TrafficGenerator:
 
             # Demand size: log-normal or Pareto distribution (mice vs elephant flows)
             if self.workload_profile == "datacenter_pareto":
-                # 80/20 rule: 80% mice flows (10-80 Mbps), 20% elephant flows (400-900 Mbps)
+                # 80/20 rule: 80% mice flows, 20% elephant flows (scaled to link speed)
                 if self.np_random.rand() < 0.80:
-                    raw_mbps = float(self.np_random.uniform(15.0, 75.0))
+                    raw_mbps = float(self.np_random.uniform(15.0 * flow_scale, 75.0 * flow_scale))
                 else:
-                    raw_mbps = float(self.np_random.uniform(400.0, 850.0))
+                    raw_mbps = float(self.np_random.uniform(400.0 * flow_scale, 850.0 * flow_scale))
             else:
                 raw_mbps = float(self.np_random.lognormal(mean=np.log(self.base_demand_mbps), sigma=0.5))
 
-            final_mbps = float(np.clip(raw_mbps * multiplier, 5.0, 950.0))
+            final_mbps = float(np.clip(raw_mbps * multiplier, min_flow_mbps, max_flow_mbps))
 
             flow = FlowDemand(
                 flow_id=f"flow_{self.current_step}_{len(demands)}",

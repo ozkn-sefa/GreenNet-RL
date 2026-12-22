@@ -38,17 +38,27 @@ class PortState(str, Enum):
 
 @dataclass
 class SwitchPowerProfile:
-    """Hardware energy profile for a network switch (simulation assumptions)."""
-    model_name: str = "Enterprise-Core-Switch"
-    chassis_base_power_w: float = 140.0   # Active idle power (chassis, fans, CPU)
-    switch_sleep_power_w: float = 8.0     # Deep sleep / standby power (whole chassis)
-    port_active_power_w: float = 12.0     # Power per fully active link port
-    port_lpi_power_w: float = 1.0         # Power per port in EEE Low Power Idle
+    """Hardware energy profile for ONE 1U data-center switch (each Fat-Tree node = one such switch).
+
+    Anchored to vendor datasheet *typical* power figures (see sources); values not in any datasheet
+    are marked ASSUMPTION and are configurable:
+      * Arista 7050S-64 (48xSFP+ + 4xQSFP+): ~125 W typical; per-port <2 W (DAC) / <3 W (optical) /
+        <5 W (40G QSFP+) / <6 W (10GBASE-T).
+      * Cisco Nexus 93180YC-EX: ~210 W typical (max ~470 W).  => a 1U 10G switch is ~125-210 W.
+      * IEEE Std 802.3az-2010 (EEE / Low Power Idle) defines the idle-port saving mechanism only; the
+        residual LPI power below is an ASSUMPTION.
+    Fully active node with 6 used ports = 140 + 6 x 3 = 158 W (inside the 125-210 W datasheet range).
+    """
+    model_name: str = "1U-10G-DC-Switch (Arista 7050 / Nexus 93180 class)"
+    chassis_base_power_w: float = 140.0   # Idle floor (fans, CPU, ASIC); datasheet typical range 125-210 W incl. ports
+    switch_sleep_power_w: float = 8.0     # ASSUMPTION: low-power standby (management plane alive); no vendor datasheet
+    port_active_power_w: float = 3.0      # Datasheet: <3 W per 10G optical port (Arista 7050), <2 W DAC, <6 W 10GBASE-T
+    port_lpi_power_w: float = 0.5         # ASSUMPTION: EEE LPI residual (~85% below active), IEEE 802.3az
     port_off_power_w: float = 0.0         # Power per administratively-down port
     eee_min_active_fraction: float = 0.05  # LPI refresh/wake overhead: min fraction of time in active
     lpi_util_threshold: float = 0.0       # utilization <= threshold => port is in pure LPI
     # Transition costs (Fast-Wake Low-Power Standby: chassis stays at 8W Suspend-to-RAM, not cold power-off)
-    wakeup_energy_penalty_j: float = 350.0   # standby -> active (ASIC wake + link training), ~140 W * ~2.5 s
+    wakeup_energy_penalty_j: float = 350.0   # standby -> active (ASIC wake + link training), ~140 W * ~2.5 s (derived)
     port_wakeup_energy_j: float = 2.0        # admin-down -> up of a single port (link training)
     wakeup_latency_s: float = 2.5            # physical fast-wake time from 8W low-power standby
     wakeup_sync_delay_ms: float = 0.45       # transient ASIC/table sync delay while switch is waking up

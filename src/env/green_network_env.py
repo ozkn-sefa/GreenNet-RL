@@ -109,8 +109,15 @@ class GreenNetworkEnv(gym.Env):
         min_dwell_steps: int = 3,
         use_dynamic_headroom: bool = False,
         override_penalty_weight: float = 0.0,
+        reward_mode: str = "legacy",
+        full_duplex: bool = False,
+        ecmp_mode: str = "single_hash",
     ):
         super().__init__()
+
+        self.reward_mode = str(reward_mode).lower().strip()
+        self.full_duplex = bool(full_duplex)
+        self.ecmp_mode = str(ecmp_mode).lower().strip()
 
         self.reward_scale = float(reward_scale)  # uniform scaling of the step reward (value-function conditioning)
         if not np.isfinite(self.reward_scale) or self.reward_scale <= 0.0:
@@ -224,6 +231,8 @@ class GreenNetworkEnv(gym.Env):
             link_capacity_mbps=self.link_capacity_mbps,
             congestion_threshold=self.congestion_threshold,
             paths_resolver=self._paths_for,
+            full_duplex=self.full_duplex,
+            ecmp_mode=self.ecmp_mode,
         )
         self.reward_engine = GreenRewardEngine(
             reward_cfg=self.reward_cfg,
@@ -234,6 +243,7 @@ class GreenNetworkEnv(gym.Env):
             sla_delay_ms=self.sla_delay_ms,
             min_dwell_steps=self.min_dwell_steps,
             override_penalty_weight=self.override_penalty_weight,
+            reward_mode=self.reward_mode,
         )
 
         # Build topology-aware graduated core action sets (or link-level sleep sets for WAN)
@@ -680,7 +690,12 @@ class GreenNetworkEnv(gym.Env):
             profile = str(options.get("profile", profile))
             burst = bool(options.get("burst", burst))
 
-            self.traffic_gen = TrafficGenerator(hosts=self.topology.hosts, seed=traffic_seed)
+            cap_scale = max(1e-6, float(self.link_capacity_mbps) / 1000.0)
+            self.traffic_gen = TrafficGenerator(
+                hosts=self.topology.hosts,
+                base_demand_mbps=80.0 * cap_scale,
+                seed=traffic_seed,
+            )
             self.traffic_gen.set_intensity(intensity)
             self.traffic_gen.set_workload_profile(profile)
             self.traffic_gen.set_burst_mode(burst)
@@ -827,10 +842,11 @@ class GreenNetworkEnv(gym.Env):
         if len(self._demand_history) > 6:
             self._demand_history.pop(0)
 
+        cap_scale = max(1e-6, float(self.link_capacity_mbps) / 1000.0)
         short_growth = 0.0
         if len(self._demand_history) >= 2:
             prev_d = self._demand_history[-2]
-            short_growth = (total_demand_mbps - prev_d) / max(250.0, prev_d)
+            short_growth = (total_demand_mbps - prev_d) / max(250.0 * cap_scale, prev_d)
 
         if self.traffic_source == "real":
             diurnal_slope = 0.0
@@ -974,6 +990,7 @@ class GreenNetworkEnv(gym.Env):
             switch_wakeups=int(trans["switch_wakeups"]),
             port_wakeups=int(trans.get("port_wakeups", 0)),
             traffic_growth_rate=self.last_traffic_growth_rate,
+            cap_scale=cap_scale,
         )
         self.prev_action = self.current_action
 
@@ -1097,8 +1114,9 @@ class GreenNetworkEnv(gym.Env):
         # 3. Proactive Traffic & Trend Context
         growth = float(getattr(self, "last_traffic_growth_rate", 0.0))
         proactive_diurnal = float(np.clip(diurnal_factor * (1.0 + 0.5 * max(0.0, growth)), 0.0, 5.0))
+        cap_scale = max(1e-6, float(self.link_capacity_mbps) / 1000.0)
         features.append(proactive_diurnal)
-        features.append(float(np.clip(total_demand / 10000.0, 0.0, 5.0)))
+        features.append(float(np.clip(total_demand / (10000.0 * cap_scale), 0.0, 5.0)))
         features.append(float(np.clip((inter_pod_count / 16.0) + 0.35 * max(0.0, growth), 0.0, 2.0)))
 
         return np.array(features, dtype=np.float32)

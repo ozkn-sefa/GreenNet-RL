@@ -23,9 +23,7 @@ import sys
 import json
 import asyncio
 import logging
-import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import Dict, Any, Optional
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -124,21 +122,36 @@ class SimulationEngine:
         self._clients_lock = threading.Lock()
         self.models_dir: Path = (models_dir if models_dir is not None else DEFAULT_MODELS_DIR).resolve()
         self.allow_heuristic_fallback: bool = bool(allow_heuristic_fallback)
-        self.env = GreenNetworkEnv(topology_type="fattree_k6", k=6, max_steps_per_episode=1000)
+        self.is_realfd_k6: bool = True
+        self.realfd_variant: str = "cont27g_ll"
+        self.realfd_model: Any = None
+        self.wave_demo_active: bool = False
+        self._wave_demo_level_gbps: float = 4.5
+        self._wave_demo_last_switch: float = 0.0
+        self._realfd_rng = __import__("numpy").random.RandomState(42)
+        self._realfd_step = 0
+        self.env = GreenNetworkEnv(
+            topology_type="fattree_k6",
+            k=6,
+            link_capacity_mbps=1000.0,
+            max_steps_per_episode=1000,
+            use_safety_filter=False,
+            reward_mode="physics_util",
+            full_duplex=True,
+            ecmp_mode="equal_split",
+        )
         self.active_mode = "RL"
-        self.data_source = "digital_twin"  # "digital_twin" or "live_mininet"
         self.manual_action = 7
         self.step_delay = 1.0
         self.clients = set()
         self.rl_agent: Optional[GreenRLAgent] = None
         self._unloaded_reason: Optional[str] = None
-        self._live_telemetry_path: Path = RESULTS_DIR / "live_sdn_telemetry.json"
-        self._live_cmd_path: Path = RESULTS_DIR / "live_mininet_cmd.json"
-        self._live_probe_path: Path = RESULTS_DIR / "live_mininet_probe.json"
+        from stable_baselines3 import PPO as _PPO
+        _fd_path = (PROJECT_ROOT / "models" / "cont27g_lowlat" / "ppo_cont27g_lowlat.zip").resolve()
+        self.realfd_model = _PPO.load(str(_fd_path), device="cpu") if _fd_path.exists() else None
 
         self.ospf_agent = OSPFBaselineAgent(env=self.env)
         self.heuristic_agent = StaticHeuristicAgent(env=self.env)
-        self._load_or_handle_missing_agent()
 
         self.last_obs, self.last_info = self.env.reset(seed=42)
         self.prev_active_cores = set(self.last_info.get("active_cores", []))
@@ -193,6 +206,8 @@ class SimulationEngine:
                     env=self.env,
                     algo=resolved_algo,
                     model_path=str(resolved_path),
+                    use_shield=False,
+                    device="cpu",
                     allow_heuristic_fallback=False,
                 )
                 self.models_dir = target_models_dir
@@ -219,9 +234,51 @@ class SimulationEngine:
                 raise
 
     def set_topology(self, topo_name: str):
-        """Switches active simulation network topology (fattree_k4, fattree_k6, nsfnet, abilene)."""
+        """Switches active simulation network topology (fattree_k4, fattree_k6, fattree_k6_fd/27g/green, nsfnet, abilene)."""
+        raw_name = str(topo_name).lower().strip()
+        fd_map = {
+            "fattree_k6_cont27g_ll": ("cont27g_ll", PROJECT_ROOT / "models" / "cont27g_lowlat" / "ppo_cont27g_lowlat.zip"),
+            "fattree_k6_cont27g": ("cont27g", PROJECT_ROOT / "models" / "continuous_k6_27g" / "ppo_cont_27g.zip"),
+            "fattree_k6_final": ("final", PROJECT_ROOT / "models" / "realfd_final_k6" / "ppo_realfd_final.zip"),
+            "fattree_k6_sym": ("sym", PROJECT_ROOT / "models" / "sym_balanced_k6" / "ppo_sym_k6.zip"),
+            "fattree_k6_fd": ("v1", PROJECT_ROOT / "models" / "real_fullduplex_k6" / "ppo_fd_k6.zip"),
+            "fattree_k6_27g": ("27g", PROJECT_ROOT / "models" / "real_fullduplex_27g_k6" / "ppo_fd_27g_k6.zip"),
+            "fattree_k6_green": ("green", PROJECT_ROOT / "models" / "balanced_green_k6" / "ppo_green_k6.zip"),
+        }
+        if raw_name in fd_map:
+            from stable_baselines3 import PPO
+            variant, fd_path = fd_map[raw_name]
+            fd_path = fd_path.resolve()
+            with self._lock:
+                new_env = GreenNetworkEnv(
+                    topology_type="fattree_k6",
+                    k=6,
+                    link_capacity_mbps=1000.0,
+                    max_steps_per_episode=1000,
+                    use_safety_filter=False,
+                    reward_mode="physics_util",
+                    full_duplex=True,
+                    ecmp_mode="equal_split",
+                )
+                new_obs, new_info = new_env.reset(seed=42)
+                self.env = new_env
+                self.rl_agent = None
+                self.is_realfd_k6 = True
+                self.realfd_variant = variant
+                self._realfd_step = 0
+                self._wave_demo_last_switch = 0.0
+                self.realfd_model = PPO.load(str(fd_path), device="cpu") if fd_path.exists() else None
+                self.ospf_agent = OSPFBaselineAgent(env=self.env)
+                self.heuristic_agent = StaticHeuristicAgent(env=self.env)
+                self.last_obs, self.last_info = new_obs, new_info
+                self.prev_active_cores = set(self.last_info.get("active_cores", []))
+                self.prev_sleep_links = set(self.last_info.get("sleeping_links", []))
+            return
+
         canonical = validate_topology(topo_name)
         with self._lock:
+            self.is_realfd_k6 = False
+            self.realfd_model = None
             if canonical == "abilene":
                 new_env = GreenNetworkEnv(
                     topology_type="abilene",
@@ -229,6 +286,13 @@ class SimulationEngine:
                     traffic_source="real",
                     real_traffic_split="val",
                     real_traffic_loop=True,
+                    max_steps_per_episode=1000,
+                )
+            elif canonical == "fattree_k6":
+                new_env = GreenNetworkEnv(
+                    topology_type="fattree_k6",
+                    k=6,
+                    link_capacity_mbps=1000.0,
                     max_steps_per_episode=1000,
                 )
             else:
@@ -255,266 +319,21 @@ class SimulationEngine:
         with self._lock:
             if mode in ["RL", "OSPF", "HEURISTIC", "MANUAL"]:
                 self.active_mode = mode
-                if self.data_source == "live_mininet":
-                    self._write_live_mininet_cmd()
 
     def set_burst(self, enabled: bool):
         with self._lock:
+            if enabled:
+                self.wave_demo_active = False
             if hasattr(self.env, "traffic_gen") and self.env.traffic_gen:
                 self.env.traffic_gen.set_burst_mode(enabled)
-            if self.data_source == "live_mininet":
-                self._write_live_mininet_cmd()
 
     def set_intensity(self, intensity: float):
         with self._lock:
+            self.wave_demo_active = False
             if hasattr(self.env, "traffic_gen") and self.env.traffic_gen:
                 if float(intensity) < 2.1 and getattr(self.env.traffic_gen, "burst_mode", False):
                     self.env.traffic_gen.set_burst_mode(False)
                 self.env.traffic_gen.set_intensity(intensity)
-            if self.data_source == "live_mininet":
-                self._write_live_mininet_cmd()
-
-    def set_data_source(self, source: str) -> str:
-        canonical = str(source).strip().lower()
-        if canonical not in {"digital_twin", "live_mininet"}:
-            raise ValueError(f"Unsupported data source '{source}'. Expected 'digital_twin' or 'live_mininet'.")
-        with self._lock:
-            self.data_source = canonical
-            if canonical == "live_mininet":
-                if getattr(self.env, "topology_type", "") != "fattree_k6":
-                    self.set_topology("fattree_k6")
-                self._write_live_mininet_cmd()
-            return self.data_source
-
-    def _write_live_mininet_cmd(self) -> None:
-        intensity = float(getattr(self.env.traffic_gen, "traffic_intensity", 0.85)) if hasattr(self.env, "traffic_gen") else 0.85
-        burst = bool(getattr(self.env.traffic_gen, "burst_mode", False)) if hasattr(self.env, "traffic_gen") else False
-        cmd = {
-            "timestamp": time.time(),
-            "intensity": round(intensity, 3),
-            "burst": burst,
-            "mode": "OSPF" if self.active_mode == "OSPF" else "RL",
-        }
-        try:
-            RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=str(RESULTS_DIR), suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(cmd, f)
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, str(self._live_cmd_path))
-        except OSError:
-            logger.warning("Could not write live Mininet command file.")
-
-    def get_mininet_status(self) -> Dict[str, Any]:
-        now = time.time()
-        if not self._live_telemetry_path.is_file():
-            return {"connected": False, "switches_connected": 0, "switches_expected": 45, "real_demand_mbps": 0.0}
-        try:
-            snap = json.loads(self._live_telemetry_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"connected": False, "switches_connected": 0, "switches_expected": 45, "real_demand_mbps": 0.0}
-        fresh = (now - float(snap.get("timestamp", 0.0))) < 15.0
-        sw_conn = int(snap.get("switches_connected", 0))
-        sw_exp = int(snap.get("switches_expected", 45))
-        return {
-            "connected": bool(fresh and sw_conn >= sw_exp and sw_exp > 0),
-            "switches_connected": sw_conn if fresh else 0,
-            "switches_expected": sw_exp,
-            "real_demand_mbps": float(snap.get("real_demand_mbps", 0.0)) if fresh else 0.0,
-            "step": int(snap.get("step", 0)),
-        }
-
-    def _build_live_mininet_payload(self) -> Dict[str, Any]:
-        import datetime
-
-        now = time.time()
-        snap = None
-        if self._live_telemetry_path.is_file():
-            try:
-                snap = json.loads(self._live_telemetry_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                snap = None
-
-        probe = {}
-        if self._live_probe_path.is_file():
-            try:
-                cand = json.loads(self._live_probe_path.read_text(encoding="utf-8"))
-                if now - float(cand.get("timestamp", 0.0)) < 15.0:
-                    probe = cand
-            except (OSError, json.JSONDecodeError):
-                probe = {}
-
-        fresh = bool(snap and (now - float(snap.get("timestamp", 0.0))) < 15.0)
-        sw_conn = int(snap.get("switches_connected", 0)) if (snap and fresh) else 0
-        sw_exp = int(snap.get("switches_expected", len(self.env.topology.switches))) if snap else len(self.env.topology.switches)
-        connected = bool(fresh and sw_conn >= sw_exp and sw_exp > 0)
-
-        active_cores = list(snap.get("active_cores", self.env.core_switches)) if connected else list(self.env.core_switches)
-        active_core_set = set(active_cores)
-        demand_mbps = float(snap.get("real_demand_mbps", 0.0)) if connected else 0.0
-        max_util = float(snap.get("max_link_util", 0.0)) if connected else 0.0
-        energy = snap.get("simulated_energy", {}) if connected else {}
-        total_power_w = float(energy.get("total_power_w", 6570.0))
-        ospf_power_w = float(energy.get("ospf_power_w", 6570.0))
-        max_power_w = float(energy.get("max_power_w", 9540.0))
-        net_savings_w = float(energy.get("net_sleep_savings_w", max(0.0, ospf_power_w - total_power_w)))
-        net_savings_pct = float(energy.get("net_sleep_savings_percent", (net_savings_w / ospf_power_w * 100.0) if ospf_power_w > 0 else 0.0))
-        total_eee_savings_pct = float(energy.get("energy_savings_percent", 0.0))
-
-        # Carbon saved per hour (420 g CO2 / kWh)
-        carbon_intensity = 420.0
-        saved_co2_g_hr = round((net_savings_w / 1000.0) * carbon_intensity, 1)
-        saved_co2_daily_kg = round((saved_co2_g_hr * 24.0) / 1000.0, 2)
-
-        avg_delay_ms = float(probe.get("ping_rtt_ms", 0.25)) if connected else 0.0
-        loss_rate = float(probe.get("ping_loss_pct", 0.0)) / 100.0 if connected else 0.0
-        active_flows = int(probe.get("active_flows", 12 if demand_mbps > 1.0 else 0)) if connected else 0
-
-        link_utils = snap.get("link_utilizations", {}) if connected else {}
-        link_loads = snap.get("link_loads", {}) if connected else {}
-        step_num = int(snap.get("step", 0)) if connected else 0
-        reason = str(snap.get("reason", "policy")) if connected else "waiting"
-        control_mode = str(snap.get("control_mode", self.active_mode)) if connected else self.active_mode
-        ppo_raw = int(snap.get("ppo_raw_action", 0)) if connected else 0
-        applied_act = int(snap.get("applied_action", 7)) if connected else 7
-
-        now_str = datetime.datetime.now().strftime("%H:%M:%S")
-        if not connected:
-            ai_speech = {
-                "title": "🔌 Canlı Mininet Bekleniyor...",
-                "message": (
-                    "OpenFlow 1.3 kontrolcüsüne bağlı aktif Mininet ağı henüz algılanmadı. "
-                    "Terminalde 'sudo mn -c && sudo .venv/bin/python mininet_scripts/live_mininet_runner.py' "
-                    "komutunu başlattığınızda 45 gerçek Open vSwitch switch otomatik bağlanacaktır."
-                ),
-                "type": "ospf",
-                "time": now_str,
-                "active_cores": active_cores,
-                "demand_mbps": 0,
-                "savings_pct": 0.0,
-            }
-        else:
-            prev_cores = getattr(self, "prev_active_cores", active_core_set)
-            newly_opened = active_core_set - prev_cores
-            newly_closed = prev_cores - active_core_set
-            self.prev_active_cores = active_core_set
-            readable_active = ", ".join(c.replace("c_", "C") for c in sorted(active_core_set))
-            if control_mode == "OSPF":
-                title = "⚡ Canlı Mininet — OSPF Modu (9/9 Açık)"
-                msg = (
-                    f"45 gerçek OVS switch üzerinde tüm 9 omurga açık tutuluyor. "
-                    f"Gerçek OpenFlow trafiği: {demand_mbps:.0f} Mbps | Ping RTT: {avg_delay_ms:.2f} ms."
-                )
-                t_cls = "ospf"
-            elif newly_opened:
-                opened_str = ", ".join(c.replace("c_", "C") for c in sorted(newly_opened))
-                title = f"📈 Canlı OpenFlow: Omurga Uyandırıldı (+{opened_str})"
-                msg = (
-                    f"Gerçek OVS sayaçlarından {demand_mbps:.0f} Mbps trafik okundu (PPO aksiyon={ppo_raw}, {reason}). "
-                    f"{len(active_core_set)}/9 core aktif ({readable_active}), kayıp %{loss_rate*100:.1f}, RTT {avg_delay_ms:.2f} ms."
-                )
-                t_cls = "scale_up"
-            elif newly_closed:
-                closed_str = ", ".join(c.replace("c_", "C") for c in sorted(newly_closed))
-                title = f"🌙 Canlı OpenFlow: Omurga Uyutuldu (-{closed_str})"
-                msg = (
-                    f"Gerçek OVS trafiği {demand_mbps:.0f} Mbps'e düştü. PPO portu kapattı (OFPPortMod) ve "
-                    f"{len(active_core_set)}/9 core'a indi! OSPF'ye göre -{net_savings_w:.0f} W (%{net_savings_pct:.1f}) tasarruf."
-                )
-                t_cls = "scale_down"
-            else:
-                title = f"🔌 Canlı Mininet OpenFlow 1.3 ({len(active_core_set)}/9 Core)"
-                msg = (
-                    f"45 gerçek Open vSwitch switch'ten anlık {demand_mbps:.0f} Mbps trafik akıyor "
-                    f"(PPO={ppo_raw}→{applied_act}, {reason}). Aktif: {readable_active} | "
-                    f"OSPF'ye göre -{net_savings_w:.0f} W (%{net_savings_pct:.1f}) tasarruf | Kayıp %{loss_rate*100:.1f}."
-                )
-                t_cls = "eco" if len(active_core_set) <= 2 else ("peak" if len(active_core_set) >= 9 else "balanced")
-
-            ai_speech = {
-                "title": title,
-                "message": msg,
-                "type": t_cls,
-                "time": now_str,
-                "active_cores": active_cores,
-                "demand_mbps": int(round(demand_mbps)),
-                "savings_pct": round(net_savings_pct, 1),
-            }
-
-        switch_states = {
-            sw: (sw in active_core_set if sw in self.env.core_switches else True)
-            for sw in self.env.topology.switches
-        }
-        nodes = [
-            {
-                "id": node,
-                "label": self.env.topology.graph.nodes[node].get("label", node),
-                "type": self.env.topology.graph.nodes[node].get("type", "switch"),
-                "x": self.env.topology.graph.nodes[node].get("x", 0),
-                "y": self.env.topology.graph.nodes[node].get("y", 0),
-                "is_active": switch_states.get(node, True),
-                "is_waking": False,
-            }
-            for node in self.env.topology.graph.nodes
-        ]
-        links = []
-        for (u, v) in self.env.links:
-            is_up = bool(switch_states.get(u, True) and switch_states.get(v, True))
-            u_val = float(link_utils.get(f"{u}->{v}", link_utils.get(f"{v}->{u}", 0.0))) if is_up else 0.0
-            l_val = float(link_loads.get(f"{u}->{v}", link_loads.get(f"{v}->{u}", 0.0))) if is_up else 0.0
-            links.append(
-                {
-                    "source": u,
-                    "target": v,
-                    "load": l_val,
-                    "utilization": u_val,
-                    "is_active": is_up,
-                    "is_sleeping": not is_up,
-                }
-            )
-
-        return {
-            "step": step_num,
-            "data_source": "live_mininet",
-            "mininet_connected": connected,
-            "switches_connected": sw_conn,
-            "switches_expected": sw_exp,
-            "mode": control_mode,
-            "topology_type": "fattree_k6",
-            "is_link_level": False,
-            "rl_policy_loaded": True,
-            "active_policy_type": "PPO" if control_mode == "RL" else "OSPF",
-            "policy_origin": "live_openflow_1.3",
-            "fallback_active": False,
-            "fallback_reason": None,
-            "active_cores": active_cores,
-            "waking_cores": [],
-            "total_demand_mbps": round(demand_mbps, 1),
-            "predicted_next_demand_mbps": round(demand_mbps, 1),
-            "traffic_growth_rate": 0.0,
-            "max_utilization": round(max_util, 4),
-            "total_power_w": round(total_power_w, 1),
-            "ospf_power_w": round(ospf_power_w, 1),
-            "max_power_w": round(max_power_w, 1),
-            "net_sleep_savings_w": round(net_savings_w, 1),
-            "net_sleep_savings_percent": round(net_savings_pct, 1),
-            "energy_savings_percent": round(total_eee_savings_pct, 1),
-            "avg_delay_ms": round(avg_delay_ms, 2),
-            "wakeup_delay_ms": 0.0,
-            "packet_loss_rate": round(loss_rate, 4),
-            "carbon_metrics": {
-                "saved_carbon_vs_ospf_g_hr": saved_co2_g_hr,
-                "saved_carbon_daily_kg": saved_co2_daily_kg,
-                "carbon_intensity_g_kwh": carbon_intensity,
-            },
-            "burst_mode": bool(getattr(self.env.traffic_gen, "burst_mode", False)) if hasattr(self.env, "traffic_gen") else False,
-            "traffic_intensity": float(getattr(self.env.traffic_gen, "traffic_intensity", 0.85)) if hasattr(self.env, "traffic_gen") else 0.85,
-            "ai_speech": ai_speech,
-            "nodes": nodes,
-            "links": links,
-            "active_demands": [{"flow_id": f"ovs_{i}", "demand_mbps": round(demand_mbps / max(1, active_flows), 1)} for i in range(active_flows)],
-            "openflow_ops": snap.get("openflow_ops", {}) if connected else {},
-        }
 
     def generate_ai_explanation(self, info: Dict[str, Any], action: int) -> Dict[str, Any]:
         import datetime
@@ -660,11 +479,61 @@ class SimulationEngine:
             return self._trigger_step_unlocked()
 
     def _trigger_step_unlocked(self) -> Dict[str, Any]:
-        if self.data_source == "live_mininet":
-            return self._build_live_mininet_payload()
         unloaded_rl_mode = False
+        external_demands = None
+        if getattr(self, "is_realfd_k6", False):
+            import numpy as _np
+            from src.network.traffic import FlowDemand as _FD
+            self._realfd_step += 1
+            tg = getattr(self.env, "traffic_gen", None)
+            burst_on = bool(getattr(tg, "burst_mode", False)) if tg is not None else False
+            inten = float(getattr(tg, "traffic_intensity", 1.0)) if tg is not None else 1.0
+            if burst_on:
+                target_gbps = float(self._realfd_rng.uniform(24.0, 27.0))
+            elif getattr(self, "wave_demo_active", False):
+                # Wall-clock 3.0s stepped wave capped at 27 Gbps
+                import time as _time
+                now_ts = _time.time()
+                if now_ts - self._wave_demo_last_switch >= 5.0:
+                    levels = [1.5, 3.0, 5.5, 10.0, 16.0, 22.0, 27.0]
+                    choices = [lv for lv in levels if abs(lv - self._wave_demo_level_gbps) > 1.5]
+                    self._wave_demo_level_gbps = float(self._realfd_rng.choice(choices))
+                    self._wave_demo_last_switch = now_ts
+                target_gbps = float(min(27.0, self._wave_demo_level_gbps * self._realfd_rng.uniform(0.97, 1.03)))
+            else:
+                cap_max = 27.0
+                wave = float(_np.sin(2.0 * _np.pi * (self._realfd_step % 60) / 60.0))
+                if inten <= 0.50:
+                    target_gbps = float(_np.clip(3.0 + 1.5 * wave, 1.5, 4.5))
+                elif inten <= 1.05:
+                    target_gbps = float(_np.clip(11.0 + 4.0 * wave, 7.0, 15.0))
+                elif inten <= 1.70:
+                    target_gbps = float(_np.clip(22.5 + 4.0 * wave, 18.0, cap_max))
+                else:
+                    target_gbps = float(_np.clip(11.0 * inten + 1.5 * wave, 1.5, cap_max))
+            hosts = list(self.env.topology.hosts)
+            half = len(hosts) // 2
+            pf = (target_gbps * 1000.0) / len(hosts)
+            external_demands = [
+                _FD(
+                    f"realfd_{self._realfd_step}_{i}",
+                    hosts[i],
+                    hosts[(i + half) % len(hosts)],
+                    round(max(10.0, pf * float(self._realfd_rng.uniform(0.96, 1.04))), 2),
+                    1,
+                    burst_on,
+                )
+                for i in range(len(hosts))
+            ]
+
         if self.active_mode == "RL":
-            if self.rl_agent is None:
+            if getattr(self, "is_realfd_k6", False):
+                if self.realfd_model is None:
+                    unloaded_rl_mode = True
+                    action = self.env.full_action
+                else:
+                    action = int(self.realfd_model.predict(self.last_obs, deterministic=True)[0])
+            elif self.rl_agent is None:
                 unloaded_rl_mode = True
                 action = self.env.full_action
             else:
@@ -676,7 +545,10 @@ class SimulationEngine:
         else:
             action = self.manual_action
 
-        self.last_obs, reward, terminated, truncated, self.last_info = self.env.step(action)
+        if external_demands is not None:
+            self.last_obs, reward, terminated, truncated, self.last_info = self.env.step(action, external_demands=external_demands)
+        else:
+            self.last_obs, reward, terminated, truncated, self.last_info = self.env.step(action)
         if terminated or truncated:
             self.last_obs, self.last_info = self.env.reset()
 
@@ -699,7 +571,6 @@ class SimulationEngine:
                 ai_speech["title"] = f"[Sezgisel Yedek] {ai_speech['title']}"
 
         payload = dict(self.last_info)
-        payload["data_source"] = "digital_twin"
         payload["mode"] = self.active_mode
         payload["reward"] = None if unloaded_rl_mode else round(reward, 2)
         payload["burst_mode"] = getattr(self.env.traffic_gen, "burst_mode", False) if hasattr(self.env, "traffic_gen") else False
@@ -708,33 +579,45 @@ class SimulationEngine:
         payload["topology_type"] = getattr(self.env, "topology_type", "fattree_k4")
         payload["is_link_level"] = getattr(self.env, "is_link_level", False)
 
-        policy_info = self.rl_agent.get_policy_info() if self.rl_agent is not None else None
-        rl_loaded = bool(policy_info and policy_info["rl_policy_loaded"])
-        payload["rl_policy_loaded"] = rl_loaded
-
-        if self.active_mode != "RL":
-            payload["active_policy_type"] = self.active_mode
-            payload["policy_origin"] = policy_info["policy_origin"] if policy_info else None
+        if getattr(self, "is_realfd_k6", False) and self.realfd_model is not None:
+            payload["rl_policy_loaded"] = True
+            if self.active_mode != "RL":
+                payload["active_policy_type"] = self.active_mode
+            else:
+                payload["active_policy_type"] = "PPO"
+            payload["policy_origin"] = "pure_ppo"
             payload["fallback_active"] = False
             payload["fallback_reason"] = None
-        elif policy_info is not None:
-            payload["active_policy_type"] = policy_info["active_policy_type"]
-            payload["policy_origin"] = policy_info["policy_origin"]
-            payload["fallback_active"] = policy_info["fallback_active"]
-            payload["fallback_reason"] = policy_info["fallback_reason"]
+            payload["model_label"] = f"PPO RealFD {self.realfd_variant.upper()} (Tablosuz)"
+            payload["wave_demo_active"] = bool(getattr(self, "wave_demo_active", False))
         else:
-            payload["active_policy_type"] = "UNLOADED"
-            payload["policy_origin"] = None
-            payload["fallback_active"] = False
-            payload["fallback_reason"] = self._unloaded_reason
-            payload["net_sleep_savings_w"] = None
-            payload["net_sleep_savings_percent"] = None
-            payload["energy_savings_percent"] = None
-            if isinstance(payload.get("carbon_metrics"), dict):
-                cm = dict(payload["carbon_metrics"])
-                cm["saved_carbon_vs_ospf_g_hr"] = None
-                cm["saved_carbon_daily_kg"] = None
-                payload["carbon_metrics"] = cm
+            policy_info = self.rl_agent.get_policy_info() if self.rl_agent is not None else None
+            rl_loaded = bool(policy_info and policy_info["rl_policy_loaded"])
+            payload["rl_policy_loaded"] = rl_loaded
+
+            if self.active_mode != "RL":
+                payload["active_policy_type"] = self.active_mode
+                payload["policy_origin"] = policy_info["policy_origin"] if policy_info else None
+                payload["fallback_active"] = False
+                payload["fallback_reason"] = None
+            elif policy_info is not None:
+                payload["active_policy_type"] = policy_info["active_policy_type"]
+                payload["policy_origin"] = policy_info["policy_origin"]
+                payload["fallback_active"] = policy_info["fallback_active"]
+                payload["fallback_reason"] = policy_info["fallback_reason"]
+            else:
+                payload["active_policy_type"] = "UNLOADED"
+                payload["policy_origin"] = None
+                payload["fallback_active"] = False
+                payload["fallback_reason"] = self._unloaded_reason
+                payload["net_sleep_savings_w"] = None
+                payload["net_sleep_savings_percent"] = None
+                payload["energy_savings_percent"] = None
+                if isinstance(payload.get("carbon_metrics"), dict):
+                    cm = dict(payload["carbon_metrics"])
+                    cm["saved_carbon_vs_ospf_g_hr"] = None
+                    cm["saved_carbon_daily_kg"] = None
+                    payload["carbon_metrics"] = cm
 
         sleeping_links = set()
         if getattr(self.env, "is_link_level", False):
@@ -870,12 +753,26 @@ def get_results_file(filename: str):
     return FileResponse(file_path)
 
 
+@app.post("/api/wave-demo/{enabled}")
+def set_wave_demo(enabled: int):
+    sim = _get_sim_engine()
+    with sim._lock:
+        sim.wave_demo_active = bool(enabled)
+        sim._wave_demo_last_switch = 0.0
+        if sim.wave_demo_active and hasattr(sim.env, "traffic_gen"):
+            sim.env.traffic_gen.set_burst_mode(False)
+        return {"ok": True, "wave_demo_active": sim.wave_demo_active}
+
+
 @app.post("/api/topology/{name}")
 def set_topology(name: str):
-    try:
-        canonical_topology = validate_topology(name)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if str(name).lower().strip() in ("fattree_k6_cont27g_ll", "fattree_k6_cont27g", "fattree_k6_final", "fattree_k6_sym", "fattree_k6_fd", "fattree_k6_27g", "fattree_k6_green"):
+        canonical_topology = str(name).lower().strip()
+    else:
+        try:
+            canonical_topology = validate_topology(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
     sim = _get_sim_engine()
     try:
         sim.set_topology(canonical_topology)
@@ -927,24 +824,6 @@ def set_traffic_intensity(intensity: float):
         sim.trigger_step()
         telemetry = sim.trigger_step()
     return {"status": "ok", "intensity": intensity, "telemetry": telemetry}
-
-
-@app.post("/api/source/{source}")
-def set_data_source(source: str):
-    sim = _get_sim_engine()
-    try:
-        active_source = sim.set_data_source(source)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-    with sim._lock:
-        telemetry = sim.trigger_step()
-    return {"status": "ok", "source": active_source, "telemetry": telemetry}
-
-
-@app.get("/api/mininet/status")
-def get_mininet_status():
-    sim = _get_sim_engine()
-    return sim.get_mininet_status()
 
 
 @app.post("/api/export-mininet")

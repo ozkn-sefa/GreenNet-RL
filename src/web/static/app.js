@@ -159,31 +159,6 @@ function updateSimDashboard(data) {
     activeTopologyType = data.topology_type || activeTopologyType;
     isLinkLevelMode = Boolean(data.is_link_level);
 
-    // Sync Dijital İkiz vs Canlı Mininet (OVS) badge & toggle state
-    const isLiveMininet = data.data_source === "live_mininet";
-    const btnSrcSim = document.getElementById("btn-src-sim");
-    const btnSrcMn = document.getElementById("btn-src-mininet");
-    if (btnSrcSim && btnSrcMn) {
-        btnSrcSim.classList.toggle("active", !isLiveMininet);
-        btnSrcMn.classList.toggle("active", isLiveMininet);
-    }
-    const statusEl = document.getElementById("ws-status");
-    const pulseEl = document.getElementById("global-pulse");
-    if (statusEl) {
-        if (isLiveMininet) {
-            if (data.mininet_connected) {
-                statusEl.textContent = `Canlı Mininet OpenFlow (${data.switches_connected}/${data.switches_expected} OVS)`;
-                if (pulseEl) pulseEl.style.background = "#06b6d4";
-            } else {
-                statusEl.textContent = "Canlı Mininet (Bekleniyor...)";
-                if (pulseEl) pulseEl.style.background = "#f59e0b";
-            }
-        } else {
-            statusEl.textContent = "Dijital İkiz (Simülasyon)";
-            if (pulseEl) pulseEl.style.background = "#10b981";
-        }
-    }
-
     const policyUi = formatPolicyIdentity(
         data.active_policy_type || "UNLOADED",
         Boolean(data.fallback_active),
@@ -331,9 +306,22 @@ function updateSimDashboard(data) {
         } else if (wakeupDelayMs > 0) {
             qosBadge.textContent = "⏳ Switch Uyanıyor (Sync)";
             qosBadge.className = "qos-pill ok";
+            qosBadge.style.color = "";
         } else {
-            qosBadge.textContent = "SLA Uyumlu (<3.5ms)";
-            qosBadge.className = "qos-pill ok";
+            const dVal = Number(data.avg_delay_ms || 0);
+            if (dVal < 1.75) {
+                qosBadge.textContent = "Yeşil / Hızlı (<1.75ms)";
+                qosBadge.className = "qos-pill ok";
+                qosBadge.style.color = "";
+            } else if (dVal <= 3.0) {
+                qosBadge.textContent = "Orta (1.75–3.0ms)";
+                qosBadge.className = "qos-pill warn";
+                qosBadge.style.color = "#fbbf24";
+            } else {
+                qosBadge.textContent = "SLA Sınırı (>3.0ms)";
+                qosBadge.className = "qos-pill danger";
+                qosBadge.style.color = "#f87171";
+            }
         }
     }
 
@@ -736,7 +724,7 @@ function spawnParticles() {
                     x0: u.x, y0: u.y, x1: v.x, y1: v.y,
                     progress: 0,
                     speed: 0.012 + Math.random() * 0.02,
-                    color: link.utilization > 0.8 ? '#ef4444' : (link.utilization > 0.4 ? '#f59e0b' : '#10b981')
+                    color: link.utilization > 0.80 ? '#ef4444' : (link.utilization > 0.50 ? '#f59e0b' : '#10b981')
                 });
             }
         }
@@ -777,11 +765,11 @@ function renderTopology() {
         } else {
             // Aktif Hat - Trafik Yoğunluğuna Göre Renk & Kalınlık
             const util = link.utilization || 0;
-            if (util > 0.8) {
+            if (util > 0.80) {
                 ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
                 ctx.lineWidth = 3.2;
-            } else if (util > 0.4) {
-                ctx.strokeStyle = "rgba(245, 158, 11, 0.8)";
+            } else if (util > 0.50) {
+                ctx.strokeStyle = "rgba(245, 158, 11, 0.82)";
                 ctx.lineWidth = 2.4;
             } else {
                 ctx.strokeStyle = "rgba(16, 185, 129, 0.65)";
@@ -876,31 +864,19 @@ if (canvas) {
 let savedSliderBeforeBurst = 85;
 
 // ================= 7. KONTROLLER & API ÇAĞRILARI =================
-function setDataSource(source) {
-    fetch(`/api/source/${source}`, { method: 'POST' })
-        .then(res => res.json())
-        .then(data => {
-            const isMn = data.source === "live_mininet";
-            const btnSrcSim = document.getElementById("btn-src-sim");
-            const btnSrcMn = document.getElementById("btn-src-mininet");
-            if (btnSrcSim && btnSrcMn) {
-                btnSrcSim.classList.toggle("active", !isMn);
-                btnSrcMn.classList.toggle("active", isMn);
-            }
-            if (data.telemetry) updateSimDashboard(data.telemetry);
-        })
-        .catch(err => console.error("Data source switch error:", err));
-}
-
 function setMode(mode) {
     fetch(`/api/mode/${mode}`, { method: 'POST' })
         .then(res => res.json())
         .then(data => {
             currentMode = data.mode;
-            const btnRl = document.getElementById("btn-mode-rl");
-            const btnOspf = document.getElementById("btn-mode-ospf");
-            if (btnRl) btnRl.classList.toggle("active", mode === "RL");
-            if (btnOspf) btnOspf.classList.toggle("active", mode === "OSPF");
+            document.querySelectorAll(".mode-pill").forEach(btn => btn.classList.remove("active"));
+            if (mode === "RL") {
+                const btn = document.getElementById("btn-mode-rl");
+                if (btn) btn.classList.add("active");
+            } else if (mode === "OSPF") {
+                const btn = document.getElementById("btn-mode-ospf");
+                if (btn) btn.classList.add("active");
+            }
             if (data.telemetry) updateSimDashboard(data.telemetry);
         });
 }
@@ -1009,4 +985,28 @@ window.addEventListener("DOMContentLoaded", () => {
     resizeCanvas();
     initSimSocket();
     requestAnimationFrame(renderTopology);
+});
+
+let waveDemoActive = false;
+function syncWaveDemoBtn(active) {
+    waveDemoActive = Boolean(active);
+    const btn = document.getElementById("btn-wave-demo");
+    if (btn) btn.classList.toggle("active", waveDemoActive);
+    if (waveDemoActive) {
+        ["preset-1", "preset-2", "preset-3", "btn-burst"].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.classList.remove("active");
+        });
+    }
+}
+function toggleWaveDemo() {
+    const next = !waveDemoActive;
+    syncWaveDemoBtn(next);
+    fetch(`/api/wave-demo/${next ? 1 : 0}`, { method: "POST" }).catch(() => {});
+}
+document.addEventListener("click", (e) => {
+    const id = e.target && e.target.id;
+    if (id === "preset-1" || id === "preset-2" || id === "preset-3" || id === "btn-burst") {
+        syncWaveDemoBtn(false);
+    }
 });

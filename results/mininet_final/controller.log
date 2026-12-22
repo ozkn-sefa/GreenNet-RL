@@ -1,0 +1,6 @@
+00:23:09 [INFO] loading app ryu_final_controller
+00:23:09 [INFO] loading app os_ken.controller.ofp_handler
+00:23:09 [INFO] instantiating app ryu_final_controller of GreenNetFinalController
+00:23:12 [INFO] [*] GreenNet-RL Final Controller (os-ken) ready | mode=RL | model=ppo_cont27g_lowlat.zip | bw=148.15 Mbps | poll=2.0s | cooldown=0.0s | shield=OFF
+00:23:12 [INFO] instantiating app os_ken.controller.ofp_handler of OFPHandler
+00:23:26 [INFO] [*] Initial 9/9 OSPF plan installed across 45 switches.

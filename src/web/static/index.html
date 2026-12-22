@@ -39,21 +39,18 @@
             <div class="ctrl-group">
                 <span class="ctrl-label">Topoloji:</span>
                 <select id="select-topo" class="custom-select" onchange="changeTopology(this.value)">
-                    <option value="fattree_k6" selected>🏢 Fat-Tree k=6 (9 Omurga, 54 Sunucu - Standart DCN)</option>
+                    <option value="fattree_k6_cont27g_ll" selected>🏆 Fat-Tree k=6 Cont-27G-LowLat (2→4→7→8, r=0.964, 2.1ms)</option>
+                    <option value="fattree_k6_cont27g">🥇 Fat-Tree k=6 PPO Cont-27G (2→4→6, r=0.941, %9.95 Net)</option>
+                    <option value="fattree_k6_final">⭐ Fat-Tree k=6 RealFD Final (2→8 Core, 2.46ms)</option>
+                    <option value="fattree_k6_27g">🌿 Fat-Tree k=6 FD-27G (1→6 Core, %8.93 Net)</option>
+                    <option value="fattree_k6_sym">⚖️ Fat-Tree k=6 PPO Sym (50/50 Enerji+Gecikme)</option>
+                    <option value="fattree_k6_fd">⚡ Fat-Tree k=6 RealFD v1 (2→9 Core)</option>
+                    <option value="fattree_k6_green">🛡️ Fat-Tree k=6 Green (2→9 Core, Maks QoS)</option>
+                    <option value="fattree_k6">🏢 Fat-Tree k=6 (9 Omurga, 54 Sunucu - Eski Standart)</option>
                     <option value="fattree_k4">🏢 Fat-Tree k=4 (4 Omurga, 16 Sunucu)</option>
                     <option value="abilene">🌐 SNDlib Abilene WAN (12 Şehir PoP)</option>
                     <option value="nsfnet">🌐 NSFNET WAN (14 Router)</option>
                 </select>
-            </div>
-
-            <!-- Veri Kaynağı: Dijital İkiz vs Gerçek Mininet OpenFlow 1.3 -->
-            <div class="mode-toggle-group" title="Veri Kaynağı: Dijital İkiz Simülasyonu veya Gerçek Linux/Mininet OpenFlow 1.3">
-                <button class="mode-pill active" id="btn-src-sim" onclick="setDataSource('digital_twin')">
-                    <span class="dot dot-gray"></span> 🧪 Dijital İkiz
-                </button>
-                <button class="mode-pill" id="btn-src-mininet" onclick="setDataSource('live_mininet')">
-                    <span class="dot dot-green"></span> 🔌 Canlı Mininet (OVS)
-                </button>
             </div>
 
             <!-- Çalışma Modu -->
@@ -71,6 +68,7 @@
                 <button class="preset-chip" id="preset-1" onclick="setTrafficPreset(0.35, '35%')">🌙 Gece (%35)</button>
                 <button class="preset-chip active" id="preset-2" onclick="setTrafficPreset(0.85, '85%')">⛅ Normal (%85)</button>
                 <button class="preset-chip" id="preset-3" onclick="setTrafficPreset(1.45, '145%')">📈 Yoğun (%145)</button>
+                <button class="preset-chip" id="btn-wave-demo" onclick="toggleWaveDemo()" title="Her 5 saniyede rastgele trafik seviyesine geçer">🌊 Dalgalı (5 sn)</button>
                 <button class="burst-chip" id="btn-burst" onclick="toggleBurst()">
                     <span class="burst-sparkle">⚡</span> Ani Patlama (Burst)
                 </button>
@@ -81,9 +79,9 @@
         <div class="nav-right">
             <div class="slider-inline-box">
                 <span class="slider-val-tag" id="traffic-slider-val">100%</span>
-                <input type="range" id="traffic-slider" min="0" max="250" value="100" step="5"
+                <input type="range" id="traffic-slider" min="25" max="250" value="100" step="5"
                        oninput="onTrafficSliderInput(this.value)" onchange="onTrafficSliderChange(this.value)"
-                       title="Ağ Trafiği Yoğunluğu (0% Boşta -> 250% 3.5 Gbps)">
+                       title="Ağ Trafiği Yoğunluğu">
             </div>
 
             <button class="ai-drawer-toggle" id="btn-toggle-ai" onclick="toggleAiDrawer()" title="AI Karar Panelini Aç / Kapat">
@@ -289,6 +287,6 @@
         </aside>
     </main>
 
-    <script src="/static/app.js?v=3.1"></script>
+    <script src="/static/app.js?v=3.0"></script>
 </body>
 </html>

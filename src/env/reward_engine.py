@@ -24,6 +24,7 @@ class GreenRewardEngine:
         sla_delay_ms: float,
         min_dwell_steps: int,
         override_penalty_weight: float,
+        reward_mode: str = "legacy",
     ) -> None:
         self.reward_cfg = dict(reward_cfg)
         self.reward_scale = float(reward_scale)
@@ -33,6 +34,10 @@ class GreenRewardEngine:
         self.sla_delay_ms = float(sla_delay_ms)
         self.min_dwell_steps = int(min_dwell_steps)
         self.override_penalty_weight = float(override_penalty_weight)
+        mode = str(reward_mode).lower().strip()
+        if mode not in ("legacy", "physics_util"):
+            raise ValueError(f"Unsupported reward_mode={reward_mode!r}; expected 'legacy' or 'physics_util'.")
+        self.reward_mode = mode
 
     @staticmethod
     def _estimate_k6_safe_cores(decision_demand: float) -> int:
@@ -75,6 +80,7 @@ class GreenRewardEngine:
         switch_wakeups: int,
         port_wakeups: int,
         traffic_growth_rate: float,
+        cap_scale: float = 1.0,
     ) -> Tuple[float, Dict[str, float]]:
         """Compute scalar step reward and full ``reward_components`` dictionary."""
         cfg = self.reward_cfg
@@ -86,31 +92,44 @@ class GreenRewardEngine:
             core_saving_ratio = (total_core_count - active_core_count) / max(1.0, total_core_count)
             energy_reward = core_saving_ratio * 16.0 * (self.energy_weight / 2.5) * cfg["energy"]
 
-            effective_demand_for_waste = max(total_demand_mbps, predicted_next_demand_mbps)
-            if int(total_core_count) == 9:
-                obs_demand = (
-                    prev_step_demands_total
-                    if (prev_step_demands_total is not None and prev_step_demands_total > 0)
-                    else total_demand_mbps
-                )
-                decision_demand = 0.70 * obs_demand + 0.30 * effective_demand_for_waste
-                estimated_safe_cores = self._estimate_k6_safe_cores(decision_demand)
+            core_set: Set[str] = set(core_switches)
+            backbone_utils = [
+                u for (u_node, v_node), u in link_utilizations.items()
+                if u_node in core_set or v_node in core_set
+            ]
+            backbone_max_util = max(backbone_utils) if backbone_utils else max_utilization
+
+            if self.reward_mode == "physics_util":
+                # Lookup-table-free physics/utilization reward:
+                # uses ONLY measured backbone utilization, energy, delay, loss, and switching.
                 waste_penalty = 0.0
-                if active_core_count > estimated_safe_cores:
-                    waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
-                elif active_core_count < estimated_safe_cores:
-                    waste_penalty = (estimated_safe_cores - active_core_count) * 4.5 * cfg["congestion"]
+                if active_core_count > 1 and backbone_max_util < 0.35:
+                    idle_headroom = (0.35 - backbone_max_util) / 0.35
+                    waste_penalty = idle_headroom * (active_core_count - 1) * 0.8 * cfg["waste"]
+                elif active_core_count < total_core_count and backbone_max_util > 0.72:
+                    headroom_deficit = (backbone_max_util - 0.72) / 0.28
+                    waste_penalty = headroom_deficit * 6.0 * cfg["congestion"]
             else:
-                estimated_safe_cores = max(1, int(np.ceil(effective_demand_for_waste / 1100.0)))
-                core_set: Set[str] = set(core_switches)
-                backbone_utils = [
-                    u for (u_node, v_node), u in link_utilizations.items()
-                    if u_node in core_set or v_node in core_set
-                ]
-                backbone_max_util = max(backbone_utils) if backbone_utils else max_utilization
-                waste_penalty = 0.0
-                if active_core_count > estimated_safe_cores and backbone_max_util < 0.70:
-                    waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
+                scale = max(1e-6, float(cap_scale))
+                effective_demand_for_waste = max(total_demand_mbps, predicted_next_demand_mbps)
+                if int(total_core_count) == 9:
+                    obs_demand = (
+                        prev_step_demands_total
+                        if (prev_step_demands_total is not None and prev_step_demands_total > 0)
+                        else total_demand_mbps
+                    )
+                    decision_demand = 0.70 * obs_demand + 0.30 * effective_demand_for_waste
+                    estimated_safe_cores = self._estimate_k6_safe_cores(decision_demand / scale)
+                    waste_penalty = 0.0
+                    if active_core_count > estimated_safe_cores:
+                        waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
+                    elif active_core_count < estimated_safe_cores:
+                        waste_penalty = (estimated_safe_cores - active_core_count) * 4.5 * cfg["congestion"]
+                else:
+                    estimated_safe_cores = max(1, int(np.ceil(effective_demand_for_waste / (1100.0 * scale))))
+                    waste_penalty = 0.0
+                    if active_core_count > estimated_safe_cores and backbone_max_util < 0.70:
+                        waste_penalty = (active_core_count - estimated_safe_cores) * 3.5 * cfg["waste"]
 
         delay_penalty = (avg_delay_ms / 2.5) * self.delay_weight * cfg["delay"]
         if avg_delay_ms > self.sla_delay_ms:

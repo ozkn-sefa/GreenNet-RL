@@ -34,6 +34,8 @@ class FlowRoutingEngine:
         link_capacity_mbps: float,
         congestion_threshold: float,
         paths_resolver: Callable[[int, FrozenSet[Tuple[str, str]]], Dict[Tuple[str, str], List[List[str]]]],
+        full_duplex: bool = False,
+        ecmp_mode: str = "single_hash",
     ) -> None:
         self.links = list(links)
         self.edge_lookup = edge_lookup
@@ -41,6 +43,11 @@ class FlowRoutingEngine:
         self.link_capacity_mbps = float(link_capacity_mbps)
         self.congestion_threshold = float(congestion_threshold)
         self._paths_resolver = paths_resolver
+        self.full_duplex = bool(full_duplex)
+        mode = str(ecmp_mode).lower().strip()
+        if mode not in ("single_hash", "equal_split"):
+            raise ValueError(f"Unsupported ecmp_mode={ecmp_mode!r}; expected 'single_hash' or 'equal_split'.")
+        self.ecmp_mode = mode
 
     def route_demands(
         self,
@@ -51,8 +58,8 @@ class FlowRoutingEngine:
     ) -> Dict[str, Any]:
         """Route demands over the active subgraph without mutating environment state."""
         paths = self._paths_resolver(action, failed)
-        loads: Dict[Tuple[str, str], float] = {l: 0.0 for l in self.links}
-        routed: List[Tuple[FlowDemand, List[Tuple[str, str]], float]] = []
+        dir_loads: Dict[Tuple[str, str], float] = {}
+        routed_parts: List[Tuple[FlowDemand, List[Tuple[str, str]], float]] = []
         dropped_unroutable = 0.0
         total_demand = 0.0
 
@@ -63,24 +70,50 @@ class FlowRoutingEngine:
             if not candidates:
                 dropped_unroutable += mbps
                 continue
-            # Deterministic ECMP hash (stable across processes, unlike hash(str))
-            h = sum(ord(c) * (i + 1) for i, c in enumerate(d.flow_id))
-            path = candidates[h % len(candidates)]
-            edges = [self.edge_lookup[(path[i], path[i + 1])] for i in range(len(path) - 1)]
-            for e in edges:
-                loads[e] += mbps
-            routed.append((d, edges, mbps))
+            if self.ecmp_mode == "equal_split" and len(candidates) > 1:
+                share = mbps / float(len(candidates))
+                selected = [(p, share) for p in candidates]
+            else:
+                # Deterministic ECMP hash (stable across processes, unlike hash(str))
+                h = sum(ord(c) * (i + 1) for i, c in enumerate(d.flow_id))
+                selected = [(candidates[h % len(candidates)], mbps)]
+
+            for path, p_mbps in selected:
+                if self.full_duplex:
+                    edges = [(path[i], path[i + 1]) for i in range(len(path) - 1)]
+                else:
+                    edges = [self.edge_lookup[(path[i], path[i + 1])] for i in range(len(path) - 1)]
+                for e in edges:
+                    dir_loads[e] = dir_loads.get(e, 0.0) + p_mbps
+                routed_parts.append((d, edges, p_mbps))
 
         cap = self.link_capacity_mbps
-        utils = {l: loads[l] / cap for l in self.links}
-        fwd = {l: (min(1.0, cap / loads[l]) if loads[l] > 0 else 1.0) for l in self.links}
-        hop_delay = {l: self.prop_delay_ms[l] + queue_delay_ms(utils[l]) for l in self.links}
+        if self.full_duplex:
+            dir_utils = {e: ld / cap for e, ld in dir_loads.items()}
+            dir_fwd = {e: (min(1.0, cap / ld) if ld > 0 else 1.0) for e, ld in dir_loads.items()}
+            dir_hop_delay = {
+                e: self.prop_delay_ms[self.edge_lookup[e]] + queue_delay_ms(dir_utils[e])
+                for e in dir_loads
+            }
+            loads: Dict[Tuple[str, str], float] = {l: 0.0 for l in self.links}
+            for (u, v), ld in dir_loads.items():
+                canon = self.edge_lookup[(u, v)]
+                if ld > loads[canon]:
+                    loads[canon] = ld
+            utils = {l: loads[l] / cap for l in self.links}
+            fwd = dir_fwd
+            hop_delay = dir_hop_delay
+        else:
+            loads = {l: dir_loads.get(l, 0.0) for l in self.links}
+            utils = {l: loads[l] / cap for l in self.links}
+            fwd = {l: (min(1.0, cap / loads[l]) if loads[l] > 0 else 1.0) for l in self.links}
+            hop_delay = {l: self.prop_delay_ms[l] + queue_delay_ms(utils[l]) for l in self.links}
 
         delays: List[float] = []
         weights: List[float] = []
         flow_nodes: List[FrozenSet[str]] = []
         lost = dropped_unroutable
-        for _d, edges, mbps in routed:
+        for _d, edges, mbps in routed_parts:
             frac = 1.0
             delay = 0.0
             nodes_on_path: set[str] = set()
