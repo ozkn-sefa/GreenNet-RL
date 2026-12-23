@@ -40,8 +40,16 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import gymnasium as gym
 import numpy as np
-from stable_baselines3 import DQN, PPO
+from stable_baselines3 import A2C, DQN, PPO
 from stable_baselines3.common.utils import set_random_seed
+
+try:
+    from sb3_contrib import QRDQN, RecurrentPPO
+    HAS_SB3_CONTRIB = True
+except ImportError:
+    QRDQN = None
+    RecurrentPPO = None
+    HAS_SB3_CONTRIB = False
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -306,6 +314,63 @@ class UtilHysteresisPolicy:
         return self.cur_action
 
 
+class ElasticTreeGreedyPolicy:
+    """Causal ElasticTree-Greedy (Heller et al., USENIX NSDI 2010) reference.
+
+    Uses only observed t-1 link utilizations with target utilization 75%,
+    15% safety headroom, and asymmetric downscale dwell (min_dwell=2).
+    """
+
+    def __init__(
+        self,
+        n_core_feats: int = 9,
+        n_link_feats: int = 162,
+        target_util: float = 0.75,
+        headroom: float = 1.15,
+        min_dwell: int = 2,
+    ):
+        self.nc = n_core_feats
+        self.nl = n_link_feats
+        self.target_util = target_util
+        self.headroom = headroom
+        self.min_dwell = min_dwell
+        self.cur_action = 7
+        self.steps_in_action = 0
+
+    def reset(self):
+        self.cur_action = 7
+        self.steps_in_action = 0
+
+    def predict(self, obs: np.ndarray) -> int:
+        # obs[-2] = total_demand_mbps / 10000.0 (1G full-duplex k=6: 54 Gbps bisection = 6 Gbps/core)
+        demand_gbps = float(obs[-2]) * 10.0 * self.headroom
+        cap_per_core_gbps = 6.0 * self.target_util  # 4.5 Gbps effective target per core
+        needed = max(2, min(9, int(np.ceil(demand_gbps / max(1e-6, cap_per_core_gbps)))))
+
+        # Map needed cores -> smallest K6 action index >= needed
+        target_action = 7
+        for idx, c in enumerate(K6_CORES):
+            if c >= needed:
+                target_action = idx
+                break
+
+        link_u = obs[self.nc:self.nc + self.nl]
+        max_u = float(np.max(link_u)) if len(link_u) else 0.0
+        if max_u > self.target_util and target_action < min(7, self.cur_action + 1):
+            target_action = min(7, self.cur_action + 1)
+
+        if target_action > self.cur_action:
+            # Scale-up immediately
+            self.cur_action = target_action
+            self.steps_in_action = 0
+        elif target_action < self.cur_action and self.steps_in_action >= self.min_dwell:
+            self.cur_action = target_action
+            self.steps_in_action = 0
+        else:
+            self.steps_in_action += 1
+        return self.cur_action
+
+
 def make_env(max_steps: int = 162, training: bool = False) -> GreenNetworkEnv:
     env = GreenNetworkEnv(
         k=6,
@@ -399,6 +464,59 @@ def train_one(algo: str, seed: int, timesteps: int, burst_prob: float, reward_pr
             device="cpu",
             verbose=0,
         )
+    elif algo.upper() == "A2C":
+        model = A2C(
+            "MlpPolicy",
+            env,
+            seed=seed,
+            learning_rate=7e-4,
+            n_steps=16,
+            gamma=0.98,
+            gae_lambda=0.95,
+            ent_coef=0.01,
+            policy_kwargs={"net_arch": [128, 128]},
+            device="cpu",
+            verbose=0,
+        )
+    elif algo.upper() == "RPPO":
+        if not HAS_SB3_CONTRIB:
+            raise ImportError("RecurrentPPO requires sb3-contrib: pip install sb3-contrib")
+        model = RecurrentPPO(
+            "MlpLstmPolicy",
+            env,
+            seed=seed,
+            learning_rate=3e-4,
+            n_steps=256,
+            batch_size=64,
+            n_epochs=10,
+            gamma=0.98,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            ent_coef=0.01,
+            policy_kwargs={"net_arch": [128], "lstm_hidden_size": 128},
+            device="cpu",
+            verbose=0,
+        )
+    elif algo.upper() == "QRDQN":
+        if not HAS_SB3_CONTRIB:
+            raise ImportError("QRDQN requires sb3-contrib: pip install sb3-contrib")
+        model = QRDQN(
+            "MlpPolicy",
+            env,
+            seed=seed,
+            learning_rate=3e-4,
+            buffer_size=15000,
+            learning_starts=min(500, max(64, timesteps // 4)),
+            batch_size=64,
+            gamma=0.98,
+            train_freq=4,
+            target_update_interval=250,
+            exploration_fraction=0.25,
+            exploration_final_eps=0.05,
+            policy_kwargs={"net_arch": [128, 128]},
+            device="cpu",
+            verbose=0,
+        )
     else:
         raise ValueError(f"Unsupported algo: {algo}")
 
@@ -420,8 +538,8 @@ def aggregate_seeds(rows: List[dict]) -> dict:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Multi-seed PPO vs DQN training & 4-suite evaluation")
-    p.add_argument("--algos", nargs="+", default=["PPO", "DQN"], choices=["PPO", "DQN"])
+    p = argparse.ArgumentParser(description="Multi-seed PPO/A2C/DQN/RPPO/QRDQN training & 4-suite evaluation")
+    p.add_argument("--algos", nargs="+", default=["PPO", "DQN"], choices=["PPO", "DQN", "A2C", "RPPO", "QRDQN"])
     p.add_argument("--seeds", nargs="+", type=int, default=[42, 101, 202])
     p.add_argument("--timesteps", type=int, default=48000)
     p.add_argument("--burst-prob", type=float, default=0.0, help="Per-step upward jump probability during training")
@@ -452,8 +570,11 @@ def main() -> None:
     for sname, sdem in suites.items():
         uh = UtilHysteresisPolicy()
         uh.reset()
+        et = ElasticTreeGreedyPolicy()
+        et.reset()
         baselines[sname] = {
             "OSPF (9/9)": evaluate_policy(sdem, lambda _o: 7),
+            "ElasticTree-Greedy (NSDI'10)": evaluate_policy(sdem, et.predict),
             "Calib-Thresh (27G)": evaluate_policy(sdem, calib_thresh_predict),
             "Util-Hysteresis": evaluate_policy(sdem, uh.predict),
         }
@@ -462,15 +583,29 @@ def main() -> None:
     per_seed: Dict[str, Dict[str, List[dict]]] = {a: {s: [] for s in suites} for a in args.algos}
     train_times: Dict[str, List[float]] = {a: [] for a in args.algos}
 
+    algo_cls_map = {"PPO": PPO, "DQN": DQN, "A2C": A2C, "RPPO": RecurrentPPO, "QRDQN": QRDQN}
+
     for algo in args.algos:
         for seed in args.seeds:
             print(f"[*] Training {algo} (seed={seed}, steps={args.timesteps}, burst_prob={args.burst_prob})...")
             mpath, secs = train_one(algo, seed, args.timesteps, args.burst_prob, args.reward_profile, out_dir)
             train_times[algo].append(secs)
-            cls = PPO if algo == "PPO" else DQN
+            cls = algo_cls_map[algo]
             model = cls.load(str(mpath), device="cpu")
             for sname, sdem in suites.items():
-                res = evaluate_policy(sdem, lambda o, m=model: int(m.predict(o, deterministic=True)[0]))
+                if algo == "RPPO":
+                    state_box = [None]
+                    ep_start_box = [np.ones((1,), dtype=bool)]
+
+                    def _pred_rppo(o, m=model, sb=state_box, eb=ep_start_box):
+                        act, st = m.predict(o, state=sb[0], episode_start=eb[0], deterministic=True)
+                        sb[0] = st
+                        eb[0] = np.zeros((1,), dtype=bool)
+                        return int(act)
+
+                    res = evaluate_policy(sdem, _pred_rppo)
+                else:
+                    res = evaluate_policy(sdem, lambda o, m=model: int(m.predict(o, deterministic=True)[0]))
                 res["seed"] = seed
                 per_seed[algo][sname].append(res)
             print(f"    done in {secs:.1f}s -> {mpath.name}")

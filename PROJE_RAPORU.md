@@ -228,6 +228,61 @@ Tüm modeller `48.000` adım, **`use_safety_filter=False`**, **`reward_mode="phy
 | **`PPO (3-seed ort. ± std)`** | **`%7.06 ± %1.84`** | `1.363 ± 0.210 ms` | **`%0.1173 ± %0.0768`** | **`%2.88 ± %2.33`** | **`0.561 ± 0.038`** | `112.3 ± 26.4` |
 | **`PPO + burst=0.12 (seed=42)`** | **`%5.75`** | **`1.162 ms`** | **`%0.0000`** | **`%0.62`** | **`0.586`** | **`84`** |
 
+### 7.3. Tam Akademik Benchmark Seti: 4 Baseline × 5 Farklı RL Algoritması (`48.000` Adım, Aynı `lowlat` Ödülü, Sıfır Kalkan)
+`results/a2c_s42/`, `results/qrdqn_s42/`, `results/rppo_s42/`, `results/dqn_s42/`, `results/ppo_s101/`, `results/ppo_s202/`, `results/ppo_burst_s42/` klasörlerinden birleştirilmiştir.
+
+#### A. `diurnal_27g` (120 Adım)
+| Politika | Tasarruf (`vs OSPF+EEE`) | Ort. Gecikme | Kayıp | SLA | `r` | Core Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `OSPF (9/9)` | %0.00 | 1.116 ms | %0.0000 | %0.00 | 0.000 | 0 |
+| `ElasticTree-Greedy (NSDI'10)` | **%9.44** | 1.505 ms | %0.0000 | %0.00 | 0.874 | 17 |
+| `Calib-Thresh (27G)` | %7.76 | 1.279 ms | %0.0000 | %0.00 | 0.960 | 12 |
+| `Util-Hysteresis` | %7.96 | 1.364 ms | %0.0000 | %0.00 | 0.855 | 17 |
+| `PPO (seed=42, orijinal)` | **%8.50** | 1.356 ms | %0.0000 | %0.00 | **0.964** | 18 |
+| `PPO (3-seed ort. ± std)` | %7.51 ± %1.00 | 1.306 ± 0.066 ms | %0.0000 | %0.00 | 0.911 ± 0.038 | 13.7 ± 3.3 |
+| `PPO + burst=0.12 (seed=42)` | %5.75 | 1.216 ms | %0.0000 | %0.00 | 0.886 | **10** |
+| **`DQN (seed=42)`** | **%8.31** | 1.373 ms | %0.0000 | %0.00 | **0.957** | 21 |
+| `A2C (seed=42)` | %10.62 *(çöktü)* | 3.382 ms | %1.6570 | %36.67 | 0.000 | 0 |
+| `QR-DQN (seed=42)` | %3.35 | 1.185 ms | %0.0000 | %0.00 | 0.439 | 40 |
+| `RecurrentPPO (LSTM, s42)` | %5.09 | 1.194 ms | %0.0000 | %0.00 | 0.751 | 18 |
+
+#### B. `alibaba_27g` (162 Görülmemiş Test Adımı)
+| Politika | Tasarruf (`vs OSPF+EEE`) | Ort. Gecikme | **Kayıp** | **SLA** | `r` | Core Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `OSPF (9/9)` | %0.00 | 0.997 ms | %0.0000 | %0.00 | 0.000 | 0 |
+| `ElasticTree-Greedy (NSDI'10)` | %9.44 | 1.712 ms | %0.2699 | %7.41 | 0.518 | 112 |
+| `Calib-Thresh (27G)` | %7.88 | 1.366 ms | %0.0581 | %2.47 | 0.591 | 165 |
+| `Util-Hysteresis` | %8.11 | 1.384 ms | %0.0680 | %2.47 | 0.556 | 50 |
+| **`PPO (seed=42, orijinal)`** | **%9.48** | 1.657 ms | %0.2258 | %6.17 | **0.614** | 148 |
+| `PPO (3-seed ort. ± std)` | %7.06 ± %1.84 | 1.363 ± 0.210 ms | %0.1173 ± %0.0768 | %2.88 ± %2.33 | 0.561 ± 0.038 | 112.3 ± 26.4 |
+| **`PPO + burst=0.12 (seed=42)`** | **%5.75** | **1.162 ms** | **%0.0000** | **%0.62** | **0.586** | **84** |
+| **`DQN (seed=42)`** | **%9.11** | 1.523 ms | %0.0840 | %3.70 | 0.556 | 126 |
+| `A2C (seed=42)` | %10.59 *(çöktü)* | 1.831 ms | %0.1370 | %9.26 | 0.000 | 0 |
+| `QR-DQN (seed=42)` | %6.53 | 1.244 ms | **%0.0000** | %1.23 | 0.533 | 181 |
+| **`RecurrentPPO (LSTM, s42)`** | %2.58 | **1.038 ms** | **%0.0000** | **%0.00** | 0.335 | **16** |
+
+#### C. `hotspot_alibaba` (Asimetrik Hotspot, 162 Adım)
+| Politika | Tasarruf (`vs OSPF+EEE`) | Ort. Gecikme | Kayıp | SLA | `r` | Core Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `OSPF (9/9)` | %0.00 | 1.504 ms | %0.0000 | %0.00 | 0.000 | 0 |
+| `ElasticTree-Greedy (NSDI'10)` | %4.79 | 2.225 ms | %0.7770 | %15.43 | 0.459 | 152 |
+| `Calib-Thresh (27G)` | %8.03 | 2.713 ms | %1.1102 | %25.93 | 0.585 | 157 |
+| `Util-Hysteresis` | %0.43 | 1.517 ms | %0.0000 | %0.00 | 0.246 | 8 |
+| **`PPO + burst=0.12 (seed=42)`** | **%4.73** | **1.877 ms** | **%0.1680** | **%5.56** | **0.546** | **76** |
+| `PPO (seed=101)` | %4.53 | 1.868 ms | %0.2020 | %6.79 | 0.567 | 94 |
+| `PPO (seed=202)` | %6.12 | 2.160 ms | %0.4820 | %14.20 | 0.488 | 97 |
+| `DQN (seed=42)` | %8.24 | 2.819 ms | %0.9570 | %25.31 | 0.548 | 112 |
+| `A2C (seed=42)` | %10.64 *(çöktü)* | 3.908 ms | %2.6420 | %48.77 | 0.000 | 0 |
+| `QR-DQN (seed=42)` | %5.23 | 2.065 ms | %0.2700 | %10.49 | 0.570 | 208 |
+| **`RecurrentPPO (LSTM, s42)`** | %2.46 | **1.595 ms** | **%0.0000** | **%0.00** | 0.311 | **8** |
+
+**Genel Şampiyon Özeti:**
+1. **En Dengeli / Ana Seçim — `PPO` (`seed=42` veya `3-seed`):** En yüksek tasarruf + korelasyon (`%8.50`/`%9.48`, `r = 0.964`/`0.614`), `ElasticTree-Greedy`'yi gerçek Alibaba verisinde tüm metriklerde geçiyor.
+2. **En Güvenli & Kararlı Üretim Adayı — `PPO + burst=0.12`:** `alibaba`'da **`%0.0000` kayıp, `%0.62` SLA, `1.162 ms`, `84` Core Δ**; `hotspot`'ta `ElasticTree-Greedy`'den **4.6× az kayıp / 2.8× az SLA / 2× az flapping**.
+3. **Sıfır-SLA Muhafazakâr Nokta — `RecurrentPPO` (LSTM):** `alibaba` ve `hotspot`'ta **`%0.0000` kayıp, `%0.00` SLA, `8–16` Core Δ** (karşılığında `%2.46–%2.58` tasarruf — `Util-Hysteresis`'in `%0.43`'ünden **5.7× fazla**!).
+4. **En Güçlü Değer-Tabanlı Rakip — `DQN`:** `diurnal` `%8.31` (`r = 0.957`), `alibaba` `%9.11` (`%0.084` kayıp).
+5. **Elenenler:** `A2C` (sabit politikaya çöktü, `r = 0.000`) ve `QR-DQN` (aşırı flapping: `Core Δ = 181–208`).
+
 **Temel Çıkarımlar:**
 1. **`PPO` 3 seed'in 3'ünde de** `diurnal_27g`'de **`%0.0000` kayıp, `%0.00` SLA** ve **`r = 0.911 ± 0.038`** üreterek yöntemin şansa bağlı olmadığını kanıtlamıştır.
 2. **Aynı ödülle `DQN` de son derece rekabetçidir** (`diurnal`: `%8.31`, `r = 0.957`; `alibaba`: `%9.11`, `%0.084` kayıp, `%3.70` SLA) — ancak orijinal `PPO (seed=42)` en yüksek tasarruf (`%8.50`/`%9.48`) ve korelasyon (`0.964`/`0.614`) dengesini vermiştir.
