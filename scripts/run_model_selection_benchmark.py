@@ -52,6 +52,8 @@ import numpy as np
 from stable_baselines3 import A2C, DQN, PPO
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+from sb3_contrib import MaskablePPO, QRDQN
+from sb3_contrib.common.wrappers import ActionMasker
 import torch
 
 from scripts.run_academic_rl_benchmark import (
@@ -85,7 +87,28 @@ TOPOLOGY_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 DEFAULT_TOPOLOGIES: Tuple[str, ...] = ("fattree_k6", "fattree_k4", "nsfnet")
-DEFAULT_ALGOS: Tuple[str, ...] = ("PPO", "DQN", "A2C")
+DEFAULT_ALGOS: Tuple[str, ...] = ("PPO", "DQN", "A2C", "MASKABLEPPO", "QRDQN")
+ALGO_DISPLAY: Dict[str, str] = {
+    "PPO": "PPO",
+    "DQN": "DQN",
+    "A2C": "A2C",
+    "MASKABLEPPO": "MaskablePPO",
+    "QRDQN": "QRDQN",
+}
+ALGO_COLORS: Dict[str, str] = {
+    "PPO": "#1B4332",
+    "DQN": "#1D4ED8",
+    "A2C": "#D97706",
+    "MASKABLEPPO": "#7C3AED",
+    "QRDQN": "#0891B2",
+}
+ALGO_MARKERS: Dict[str, str] = {
+    "PPO": "o",
+    "DQN": "s",
+    "A2C": "^",
+    "MASKABLEPPO": "P",
+    "QRDQN": "D",
+}
 DEFAULT_TRAIN_SEEDS: Tuple[int, ...] = (42, 123, 456)
 DEFAULT_MILESTONES: Tuple[Tuple[str, int], ...] = (
     ("15k", 15_000),
@@ -111,16 +134,57 @@ def _configure_worker_threads() -> None:
     torch.set_num_threads(1)
 
 
-def _measure_inference_ms(model: Any, obs_shape: Tuple[int, ...], n_iters: int = 200) -> float:
+def _mask_fn(env: gym.Env) -> np.ndarray:
+    """Causal feasibility action mask for MaskablePPO."""
+    return np.asarray(env.unwrapped.action_mask(), dtype=bool)
+
+
+class MaskablePolicyAdapter:
+    """Inference adapter for MaskablePPO that passes the causal env action mask."""
+
+    def __init__(self, model: Any, name: str) -> None:
+        self.model = model
+        self.name = name
+
+    def predict(
+        self,
+        observation: np.ndarray,
+        deterministic: bool = True,
+        action_masks: Optional[np.ndarray] = None,
+    ) -> int:
+        action, _ = self.model.predict(
+            observation,
+            deterministic=deterministic,
+            action_masks=action_masks,
+        )
+        if isinstance(action, np.ndarray):
+            return int(action.item())
+        return int(action)
+
+
+def _measure_inference_ms(
+    model: Any,
+    obs_shape: Tuple[int, ...],
+    n_iters: int = 200,
+    is_maskable: bool = False,
+    n_actions: int = 8,
+) -> float:
     """Measures mean deterministic inference latency in milliseconds per step."""
     rng = np.random.default_rng(2026)
     samples = rng.uniform(0.0, 1.0, size=(n_iters, *obs_shape)).astype(np.float32)
+    mask = np.ones(n_actions, dtype=bool) if is_maskable else None
     # Warm-up
     for i in range(min(10, n_iters)):
-        model.predict(samples[i], deterministic=True)
+        if is_maskable:
+            model.predict(samples[i], deterministic=True, action_masks=mask)
+        else:
+            model.predict(samples[i], deterministic=True)
     t0 = time.perf_counter()
     for i in range(n_iters):
-        model.predict(samples[i], deterministic=True)
+        if is_maskable:
+            model.predict(samples[i], deterministic=True, action_masks=mask)
+        else:
+            model.predict(samples[i], deterministic=True)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return round(elapsed_ms / max(1, n_iters), 4)
 
@@ -189,7 +253,11 @@ def _eval_on_reused_env(
     prev_active: Optional[frozenset] = None
 
     for _ in range(steps):
-        requested = _extract_action(agent, obs, deterministic=True)
+        if isinstance(agent, MaskablePolicyAdapter):
+            mask = np.asarray(env.action_mask(), dtype=bool)
+            requested = agent.predict(obs, deterministic=True, action_masks=mask)
+        else:
+            requested = _extract_action(agent, obs, deterministic=True)
         obs, reward, terminated, truncated, info = env.step(requested)
 
         applied = int(env.current_action)
@@ -363,11 +431,14 @@ def _run_single_trajectory_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             hybrid_profile="hybrid_dc",
             use_safety_filter=False,
         )
-        return Monitor(AcademicTrainingRandomizer(base, rng_seed=train_seed + 1000))
+        wrapped: gym.Env = Monitor(AcademicTrainingRandomizer(base, rng_seed=train_seed + 1000))
+        if algo == "MASKABLEPPO":
+            wrapped = ActionMasker(wrapped, _mask_fn)
+        return wrapped
 
     vec_env: Any = DummyVecEnv([_make_train_env])
     obs_shape = tuple(int(d) for d in vec_env.observation_space.shape)
-    if algo in {"PPO", "A2C"}:
+    if algo in {"PPO", "A2C", "MASKABLEPPO"}:
         vec_env = VecNormalize(
             vec_env,
             training=True,
@@ -395,9 +466,49 @@ def _run_single_trajectory_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             seed=train_seed,
             device="cpu",
         )
+    elif algo == "MASKABLEPPO":
+        ppo_cfg = agents_cfg["ppo"]
+        model = MaskablePPO(
+            policy="MlpPolicy",
+            env=vec_env,
+            learning_rate=float(ppo_cfg["learning_rate"]),
+            n_steps=int(ppo_cfg["n_steps"]),
+            batch_size=int(ppo_cfg["batch_size"]),
+            n_epochs=int(ppo_cfg["n_epochs"]),
+            gamma=gamma_val,
+            gae_lambda=float(ppo_cfg["gae_lambda"]),
+            clip_range=float(ppo_cfg["clip_range"]),
+            ent_coef=float(ppo_cfg["ent_coef"]),
+            policy_kwargs={"net_arch": ppo_cfg["net_arch"]},
+            verbose=0,
+            seed=train_seed,
+            device="cpu",
+        )
     elif algo == "DQN":
         dqn_cfg = agents_cfg["dqn"]
         model = DQN(
+            policy="MlpPolicy",
+            env=vec_env,
+            learning_rate=float(dqn_cfg["learning_rate"]),
+            buffer_size=int(dqn_cfg["buffer_size"]),
+            learning_starts=int(dqn_cfg["learning_starts"]),
+            batch_size=int(dqn_cfg["batch_size"]),
+            tau=float(dqn_cfg["tau"]),
+            gamma=gamma_val,
+            train_freq=int(dqn_cfg["train_freq"]),
+            gradient_steps=int(dqn_cfg["gradient_steps"]),
+            target_update_interval=int(dqn_cfg["target_update_interval"]),
+            exploration_fraction=float(dqn_cfg["exploration_fraction"]),
+            exploration_initial_eps=float(dqn_cfg["exploration_initial_eps"]),
+            exploration_final_eps=float(dqn_cfg["exploration_final_eps"]),
+            policy_kwargs={"net_arch": dqn_cfg["net_arch"]},
+            verbose=0,
+            seed=train_seed,
+            device="cpu",
+        )
+    elif algo == "QRDQN":
+        dqn_cfg = agents_cfg["dqn"]
+        model = QRDQN(
             policy="MlpPolicy",
             env=vec_env,
             learning_rate=float(dqn_cfg["learning_rate"]),
@@ -464,9 +575,19 @@ def _run_single_trajectory_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(vec_env, VecNormalize):
             vec_env.save(str(run_dir / f"{algo.lower()}_{label}_vecnormalize.pkl"))
 
-        inf_ms = _measure_inference_ms(model, obs_shape, n_iters=200)
+        inf_ms = _measure_inference_ms(
+            model,
+            obs_shape,
+            n_iters=200,
+            is_maskable=(algo == "MASKABLEPPO"),
+            n_actions=int(vec_env.action_space.n),
+        )
 
-        adapter = SB3PolicyAdapter(model, f"{algo}_{label}_s{train_seed}")
+        adapter: Any = (
+            MaskablePolicyAdapter(model, f"{algo}_{label}_s{train_seed}")
+            if algo == "MASKABLEPPO"
+            else SB3PolicyAdapter(model, f"{algo}_{label}_s{train_seed}")
+        )
         raw_eps: List[Dict[str, Any]] = []
         safe_eps: List[Dict[str, Any]] = []
         for reg in test_regimes:
@@ -728,8 +849,8 @@ def plot_step_curves(
     out_path: Path,
 ) -> None:
     """Plots Energy Savings, Switch Toggles, and SafeFilter Override vs Steps across all topologies."""
-    colors = {"PPO": "#1B4332", "DQN": "#1D4ED8", "A2C": "#D97706"}
-    markers = {"PPO": "o", "DQN": "s", "A2C": "^"}
+    colors = ALGO_COLORS
+    markers = ALGO_MARKERS
     x = np.arange(len(milestone_labels))
 
     n_topos = len(topologies)
@@ -749,11 +870,12 @@ def plot_step_curves(
         for c_idx, (metric, col_title, is_energy) in enumerate(col_specs):
             ax = axes[r_idx, c_idx]
             for algo in algos:
+                disp = ALGO_DISPLAY.get(algo, algo)
                 ys = [ta["cells"][f"{algo}_{lbl}"]["safe"][metric]["mean"] for lbl in milestone_labels]
                 lo = [ta["cells"][f"{algo}_{lbl}"]["safe"][metric]["ci_low"] for lbl in milestone_labels]
                 hi = [ta["cells"][f"{algo}_{lbl}"]["safe"][metric]["ci_high"] for lbl in milestone_labels]
-                ax.plot(x, ys, label=f"{algo} + SafeFilter", color=colors[algo], marker=markers[algo], linewidth=2.2)
-                ax.fill_between(x, lo, hi, color=colors[algo], alpha=0.12)
+                ax.plot(x, ys, label=f"{disp} + SafeFilter", color=colors.get(algo, "#374151"), marker=markers.get(algo, "o"), linewidth=2.2)
+                ax.fill_between(x, lo, hi, color=colors.get(algo, "#374151"), alpha=0.10)
 
             if is_energy:
                 ax.axhline(et_save, color="#6B7280", linestyle="--", linewidth=1.3, label="ElasticTree-Greedy")
@@ -773,7 +895,7 @@ def plot_step_curves(
                 ax.legend(fontsize=8, loc="best")
 
     fig.suptitle(
-        "GreenNet-RL — Tüm Topolojilerde PPO vs DQN vs A2C Eğitim Adımı Analizi (15k–100k, Çoklu Tohum)",
+        "GreenNet-RL — Tüm Topolojilerde Çoklu-RL Eğitim Adımı Analizi (15k–100k, Çoklu Tohum)",
         fontsize=13,
         fontweight="bold",
         y=0.995,
@@ -791,16 +913,16 @@ def plot_scorecard(
     out_path: Path,
 ) -> None:
     """Plots the 6-criteria composite score of each algorithm's best milestone per topology."""
-    colors = {"PPO": "#1B4332", "DQN": "#1D4ED8", "A2C": "#D97706"}
-    fig, axes = plt.subplots(1, len(topologies), figsize=(5.2 * len(topologies), 4.8), dpi=300, squeeze=False)
+    colors = ALGO_COLORS
+    fig, axes = plt.subplots(1, len(topologies), figsize=(6.2 * len(topologies), 5.0), dpi=300, squeeze=False)
 
     for idx, topo in enumerate(topologies):
         ax = axes[0, idx]
         ta = topo_analyses[topo]
         best_keys = [ta["best_per_algo"][a] for a in algos]
         scores = [ta["scorecard"][k]["composite_score_100"] for k in best_keys]
-        labels = [f"{a}\n({ta['best_per_algo'][a].split('_')[1]})" for a in algos]
-        bars = ax.bar(labels, scores, color=[colors[a] for a in algos], width=0.55, edgecolor="#111827", linewidth=0.8)
+        labels = [f"{ALGO_DISPLAY.get(a, a)}\n({ta['best_per_algo'][a].split('_')[1]})" for a in algos]
+        bars = ax.bar(labels, scores, color=[colors.get(a, "#374151") for a in algos], width=0.55, edgecolor="#111827", linewidth=0.8)
 
         winner_algo = ta["winner"].split("_")[0]
         for bar, sc, a in zip(bars, scores, algos):
@@ -840,8 +962,8 @@ def plot_pareto_all_topos(
     out_path: Path,
 ) -> None:
     """Plots Energy Savings vs Switch Toggles (annotated with SLA) across all topologies."""
-    colors = {"PPO": "#1B4332", "DQN": "#1D4ED8", "A2C": "#D97706"}
-    fig, axes = plt.subplots(1, len(topologies), figsize=(5.4 * len(topologies), 4.6), dpi=300, squeeze=False)
+    colors = ALGO_COLORS
+    fig, axes = plt.subplots(1, len(topologies), figsize=(5.8 * len(topologies), 4.8), dpi=300, squeeze=False)
 
     for idx, topo in enumerate(topologies):
         ax = axes[0, idx]
@@ -1000,7 +1122,7 @@ def write_markdown_report(
 
         lines += [
             "",
-            "### B. PPO vs DQN vs A2C — 15k / 30k / 50k / 100k Karar Matrisi (+ SafeFilter, Çoklu Tohum Ortalaması)",
+            "### B. Çoklu-RL (PPO / DQN / A2C / MaskablePPO / QRDQN) — 15k / 30k / 50k / 100k Karar Matrisi (+ SafeFilter)",
             "",
             "| Aday | Bileşik Skor | Tasarruf (%) [95% GA] | SLA (%) | P95 Gecikme (ms) | Toggle | Override (%) | Tohum Std (Tasarruf) | Çıkarım (ms) | Eğitim (sn) |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -1082,7 +1204,7 @@ def _parse_milestones(raw: str) -> List[Tuple[str, int]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-Topology PPO vs DQN vs A2C Model Selection Benchmark")
     parser.add_argument("--topologies", type=str, default="fattree_k6,fattree_k4,nsfnet")
-    parser.add_argument("--algos", type=str, default="PPO,DQN,A2C")
+    parser.add_argument("--algos", type=str, default="PPO,DQN,A2C,MaskablePPO,QRDQN")
     parser.add_argument("--milestones", type=str, default="15k,30k,50k,100k")
     parser.add_argument("--train-seeds", type=str, default="42,123,456")
     parser.add_argument("--n-test-seeds", type=int, default=5)
