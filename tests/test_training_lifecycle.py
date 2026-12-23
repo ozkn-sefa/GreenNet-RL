@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 import zipfile
 
@@ -43,6 +44,17 @@ def _drain_queue(q: queue.Queue) -> List[Dict[str, Any]]:
             items.append(q.get_nowait())
         except queue.Empty:
             return items
+
+
+def _wait_for_idle(manager: LiveTrainingManager, timeout: float = 5.0) -> None:
+    """Joins active worker if still running and waits until manager reaches STATE_IDLE."""
+    worker = manager.active_thread
+    if worker is not None:
+        worker.join(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while manager.state != STATE_IDLE and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert manager.state == STATE_IDLE
 
 
 def _terminal_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -543,9 +555,7 @@ def test_training_and_serialization_exceptions_preserve_model_and_checkpoints(
         monkeypatch.setattr(manager, "_build_model", lambda algo, env, lr, mf=model_factory: mf())
 
         assert manager.start_training(algo="PPO", timesteps=PPO_N_STEPS, lr=3e-4, topology_type="fattree_k6")["status"] == "ok"
-        worker = manager.active_thread
-        assert worker is not None
-        worker.join(timeout=5.0)
+        _wait_for_idle(manager)
 
         assert manager.state == STATE_IDLE, label
         assert manager.model is prev_model, label
@@ -607,10 +617,7 @@ def test_restart_rejected_after_cleanup_while_worker_thread_still_alive(
     monkeypatch.setattr(manager, "_run_training_worker", real_run_worker)
     res2 = manager.start_training(algo="PPO", timesteps=PPO_N_STEPS, lr=3e-4, topology_type="fattree_k6")
     assert res2["status"] == "ok"
-    w2 = manager.active_thread
-    assert w2 is not None
-    w2.join(timeout=5.0)
-    assert manager.state == STATE_IDLE
+    _wait_for_idle(manager)
 
 
 def test_stop_between_reservation_and_thread_start_cancels_before_env_creation(
@@ -704,14 +711,14 @@ def test_consecutive_runs_drain_stale_telemetry_and_correlate_run_id(
 
     res1 = manager.start_training(algo="PPO", timesteps=PPO_N_STEPS, lr=3e-4, topology_type="fattree_k6")
     assert res1["run_id"] == 1
-    manager.active_thread.join(timeout=5.0)
+    _wait_for_idle(manager)
     # Intentionally do NOT drain telemetry_queue before starting run 2.
     assert not manager.telemetry_queue.empty()
 
     monkeypatch.setattr(manager, "_build_model", lambda algo, env, lr: _ControlledModel())
     res2 = manager.start_training(algo="PPO", timesteps=PPO_N_STEPS, lr=3e-4, topology_type="fattree_k6")
     assert res2["run_id"] == 2
-    manager.active_thread.join(timeout=5.0)
+    _wait_for_idle(manager)
 
     run2_events = _drain_queue(manager.telemetry_queue)
     assert len(run2_events) > 0
