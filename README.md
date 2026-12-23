@@ -19,6 +19,9 @@
 * `models/continuous_k6_27g/` — Maks. enerji tasarrufu modeli (**`PPO Cont-27G`**)
 * `data/alibaba/pai_job_no_estimate_100K.csv` — 100.000 gerçek Alibaba PAI 2020 işi (kronolojik %70/embargo/%15/embargo/%15)
 * `scripts/verify_real_trace_final.py` — Tek komutla yeniden üretilebilir gerçek iz doğrulaması
+* `scripts/train_multiseed_compare.py` — Aynı `Cont-27G-LowLat` ödülüyle çoklu-seed **PPO vs DQN** eğitimi (`--burst-prob` destekli) + 4 senaryolu otomatik değerlendirme (`diurnal_27g`, `alibaba_27g`, `perm_diurnal`, `hotspot_alibaba`)
+* `mininet/` — Linux VM üzerinde `1:6.75` ölçekli (`148.15 Mbps` link / `4.0 Gbps` trafik) gerçek **Mininet + Open vSwitch + OpenFlow 1.3** doğrulama paketi (`USE_TC=1`, `PROFILE=alibaba`, `COOLDOWN=6.0` destekli)
+* `PROJE_RAPORU.md` — Tüm deneysel sonuçları ve Mininet 18-faz tablosunu içeren detaylı proje raporu
 * `results/final_verification/` — Doğrulama sonuçları (`verification_results.json`, `real_trace_verification.png`, `VERIFICATION_REPORT.md`)
 
 ## Akademik Notlar
