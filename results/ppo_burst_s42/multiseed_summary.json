@@ -1,0 +1,401 @@
+{
+  "config": {
+    "algos": [
+      "PPO"
+    ],
+    "seeds": [
+      42
+    ],
+    "timesteps": 48000,
+    "burst_prob": 0.12,
+    "reward_profile": "lowlat",
+    "smoke": false
+  },
+  "train_seconds": {
+    "PPO": 2067.7
+  },
+  "baselines": {
+    "diurnal_27g": {
+      "OSPF (9/9)": {
+        "savings_vs_ospf_eee_pct": 0.0,
+        "mean_delay_ms": 1.116,
+        "max_delay_ms": 1.8,
+        "mean_loss_pct": 0.0,
+        "sla_violation_pct": 0.0,
+        "corr_r": 0.0,
+        "core_delta": 0,
+        "unique_cores": [
+          9
+        ]
+      },
+      "Calib-Thresh (27G)": {
+        "savings_vs_ospf_eee_pct": 7.76,
+        "mean_delay_ms": 1.279,
+        "max_delay_ms": 1.96,
+        "mean_loss_pct": 0.0,
+        "sla_violation_pct": 0.0,
+        "corr_r": 0.96,
+        "core_delta": 12,
+        "unique_cores": [
+          2,
+          4,
+          7,
+          8
+        ]
+      },
+      "Util-Hysteresis": {
+        "savings_vs_ospf_eee_pct": 7.96,
+        "mean_delay_ms": 1.364,
+        "max_delay_ms": 2.37,
+        "mean_loss_pct": 0.0,
+        "sla_violation_pct": 0.0,
+        "corr_r": 0.855,
+        "core_delta": 17,
+        "unique_cores": [
+          2,
+          3,
+          4,
+          6,
+          7,
+          8
+        ]
+      }
+    },
+    "alibaba_27g": {
+      "OSPF (9/9)": {
+        "savings_vs_ospf_eee_pct": 0.0,
+        "mean_delay_ms": 0.997,
+        "max_delay_ms": 1.8,
+        "mean_loss_pct": 0.0,
+        "sla_violation_pct": 0.0,
+        "corr_r": 0.0,
+        "core_delta": 0,
+        "unique_cores": [
+          9
+        ]
+      },
+      "Calib-Thresh (27G)": {
+        "savings_vs_ospf_eee_pct": 7.88,
+        "mean_delay_ms": 1.366,
+        "max_delay_ms": 7.82,
+        "mean_loss_pct": 0.0581,
+        "sla_violation_pct": 2.47,
+        "corr_r": 0.591,
+        "core_delta": 165,
+        "unique_cores": [
+          2,
+          4,
+          7,
+          8
+        ]
+      },
+      "Util-Hysteresis": {
+        "savings_vs_ospf_eee_pct": 8.11,
+        "mean_delay_ms": 1.384,
+        "max_delay_ms": 8.26,
+        "mean_loss_pct": 0.068,
+        "sla_violation_pct": 2.47,
+        "corr_r": 0.556,
+        "core_delta": 50,
+        "unique_cores": [
+          2,
+          3,
+          4,
+          6,
+          7
+        ]
+      }
+    },
+    "perm_diurnal": {
+      "OSPF (9/9)": {
+        "savings_vs_ospf_eee_pct": 0.0,
+        "mean_delay_ms": 3.102,
+        "max_delay_ms": 13.36,
+        "mean_loss_pct": 2.829,
+        "sla_violation_pct": 32.5,
+        "corr_r": 0.0,
+        "core_delta": 0,
+        "unique_cores": [
+          9
+        ]
+      },
+      "Calib-Thresh (27G)": {
+        "savings_vs_ospf_eee_pct": 7.78,
+        "mean_delay_ms": 4.025,
+        "max_delay_ms": 16.26,
+        "mean_loss_pct": 5.5877,
+        "sla_violation_pct": 40.0,
+        "corr_r": 0.96,
+        "core_delta": 12,
+        "unique_cores": [
+          2,
+          4,
+          7,
+          8
+        ]
+      },
+      "Util-Hysteresis": {
+        "savings_vs_ospf_eee_pct": 4.08,
+        "mean_delay_ms": 3.159,
+        "max_delay_ms": 13.36,
+        "mean_loss_pct": 2.829,
+        "sla_violation_pct": 32.5,
+        "corr_r": 0.808,
+        "core_delta": 19,
+        "unique_cores": [
+          2,
+          3,
+          4,
+          6,
+          7,
+          8,
+          9
+        ]
+      }
+    },
+    "hotspot_alibaba": {
+      "OSPF (9/9)": {
+        "savings_vs_ospf_eee_pct": 0.0,
+        "mean_delay_ms": 1.504,
+        "max_delay_ms": 2.8,
+        "mean_loss_pct": 0.0,
+        "sla_violation_pct": 0.0,
+        "corr_r": 0.0,
+        "core_delta": 0,
+        "unique_cores": [
+          9
+        ]
+      },
+      "Calib-Thresh (27G)": {
+        "savings_vs_ospf_eee_pct": 8.03,
+        "mean_delay_ms": 2.713,
+        "max_delay_ms": 10.32,
+        "mean_loss_pct": 1.1102,
+        "sla_violation_pct": 25.93,
+        "corr_r": 0.585,
+        "core_delta": 157,
+        "unique_cores": [
+          2,
+          4,
+          7,
+          8
+        ]
+      },
+      "Util-Hysteresis": {
+        "savings_vs_ospf_eee_pct": 0.43,
+        "mean_delay_ms": 1.517,
+        "max_delay_ms": 2.8,
+        "mean_loss_pct": 0.0,
+        "sla_violation_pct": 0.0,
+        "corr_r": 0.246,
+        "core_delta": 8,
+        "unique_cores": [
+          6,
+          7,
+          8,
+          9
+        ]
+      }
+    }
+  },
+  "aggregated": {
+    "PPO": {
+      "diurnal_27g": {
+        "savings_vs_ospf_eee_pct": {
+          "mean": 5.75,
+          "std": 0.0
+        },
+        "mean_delay_ms": {
+          "mean": 1.216,
+          "std": 0.0
+        },
+        "max_delay_ms": {
+          "mean": 1.96,
+          "std": 0.0
+        },
+        "mean_loss_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "sla_violation_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "corr_r": {
+          "mean": 0.886,
+          "std": 0.0
+        },
+        "core_delta": {
+          "mean": 10.0,
+          "std": 0.0
+        }
+      },
+      "alibaba_27g": {
+        "savings_vs_ospf_eee_pct": {
+          "mean": 5.75,
+          "std": 0.0
+        },
+        "mean_delay_ms": {
+          "mean": 1.162,
+          "std": 0.0
+        },
+        "max_delay_ms": {
+          "mean": 4.04,
+          "std": 0.0
+        },
+        "mean_loss_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "sla_violation_pct": {
+          "mean": 0.62,
+          "std": 0.0
+        },
+        "corr_r": {
+          "mean": 0.586,
+          "std": 0.0
+        },
+        "core_delta": {
+          "mean": 84.0,
+          "std": 0.0
+        }
+      },
+      "perm_diurnal": {
+        "savings_vs_ospf_eee_pct": {
+          "mean": 5.32,
+          "std": 0.0
+        },
+        "mean_delay_ms": {
+          "mean": 3.465,
+          "std": 0.0
+        },
+        "max_delay_ms": {
+          "mean": 14.9,
+          "std": 0.0
+        },
+        "mean_loss_pct": {
+          "mean": 3.932,
+          "std": 0.0
+        },
+        "sla_violation_pct": {
+          "mean": 35.83,
+          "std": 0.0
+        },
+        "corr_r": {
+          "mean": 0.869,
+          "std": 0.0
+        },
+        "core_delta": {
+          "mean": 10.0,
+          "std": 0.0
+        }
+      },
+      "hotspot_alibaba": {
+        "savings_vs_ospf_eee_pct": {
+          "mean": 4.73,
+          "std": 0.0
+        },
+        "mean_delay_ms": {
+          "mean": 1.877,
+          "std": 0.0
+        },
+        "max_delay_ms": {
+          "mean": 6.97,
+          "std": 0.0
+        },
+        "mean_loss_pct": {
+          "mean": 0.168,
+          "std": 0.0
+        },
+        "sla_violation_pct": {
+          "mean": 5.56,
+          "std": 0.0
+        },
+        "corr_r": {
+          "mean": 0.546,
+          "std": 0.0
+        },
+        "core_delta": {
+          "mean": 76.0,
+          "std": 0.0
+        }
+      }
+    }
+  },
+  "per_seed": {
+    "PPO": {
+      "diurnal_27g": [
+        {
+          "savings_vs_ospf_eee_pct": 5.75,
+          "mean_delay_ms": 1.216,
+          "max_delay_ms": 1.96,
+          "mean_loss_pct": 0.0,
+          "sla_violation_pct": 0.0,
+          "corr_r": 0.886,
+          "core_delta": 10,
+          "unique_cores": [
+            4,
+            6,
+            7,
+            8
+          ],
+          "seed": 42
+        }
+      ],
+      "alibaba_27g": [
+        {
+          "savings_vs_ospf_eee_pct": 5.75,
+          "mean_delay_ms": 1.162,
+          "max_delay_ms": 4.04,
+          "mean_loss_pct": 0.0,
+          "sla_violation_pct": 0.62,
+          "corr_r": 0.586,
+          "core_delta": 84,
+          "unique_cores": [
+            4,
+            6,
+            7,
+            8
+          ],
+          "seed": 42
+        }
+      ],
+      "perm_diurnal": [
+        {
+          "savings_vs_ospf_eee_pct": 5.32,
+          "mean_delay_ms": 3.465,
+          "max_delay_ms": 14.9,
+          "mean_loss_pct": 3.9318,
+          "sla_violation_pct": 35.83,
+          "corr_r": 0.869,
+          "core_delta": 10,
+          "unique_cores": [
+            4,
+            6,
+            7,
+            8
+          ],
+          "seed": 42
+        }
+      ],
+      "hotspot_alibaba": [
+        {
+          "savings_vs_ospf_eee_pct": 4.73,
+          "mean_delay_ms": 1.877,
+          "max_delay_ms": 6.97,
+          "mean_loss_pct": 0.1683,
+          "sla_violation_pct": 5.56,
+          "corr_r": 0.546,
+          "core_delta": 76,
+          "unique_cores": [
+            4,
+            6,
+            7,
+            8
+          ],
+          "seed": 42
+        }
+      ]
+    }
+  }
+}

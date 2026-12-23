@@ -183,5 +183,53 @@ USE_TC=1 ./mininet/run_mininet_test.sh
 2. **Gerçek Ağ Ölçümleri:** Mininet koşusunda OpenFlow 1.3 akış/port yönetimi, `iperf` trafiği, `ping` RTT ve paket kaybı değerleri gerçek Linux/Open vSwitch ortamından ölçülmüştür.
 3. **Alibaba PAI 2020 İzinin Doğası:** Bu veri seti doğrudan paket yakalama (PCAP) değil, GPU iş yoğunluğu zaman serisidir; sızıntısız (`train p98`) ölçekleme ile veri merkezi dalgalanma eğrisi (trace-driven proxy) olarak kullanılmıştır.
 4. **Mininet `use_tc=false` Koşusu:** Düz `Link` kullanıldığında fiziksel bant genişliği kısıtlaması (HTB kuyruklaması) devreye girmez; gerçek kuyruklama gecikmesi `USE_TC=1` ile ayrıca ölçülebilir.
-5. **İsteğe Bağlı Ek Test:** Alibaba PAI 2020 eğrisi simülatörde tam doğrulanmıştır; Mininet koşusu `diurnal` profiliyle tamamlanmış olup `PROFILE=alibaba` komutuyla gerçek OVS üzerinde de tek adımda çalıştırılabilir.
+5. **İsteğe Bağlı Ek Test:** Alibaba PAI 2020 eğrisi simülatörde tam doğrulanmıştır; Mininet koşusu hem `use_tc=false` hem `use_tc=true` (TBF) ile `diurnal` profilinde tamamlanmış olup `PROFILE=alibaba` komutuyla gerçek OVS üzerinde de tek adımda çalıştırılabilir.
+
+---
+
+## 7. Ek Doğrulamalar: Gerçek Linux `TCLink TBF`, `DQN vs PPO`, `3-Seed` ve `Burst` Eğitimi
+
+### 7.1. Gerçek Linux `TCLink TBF` Mininet Koşusu (`mininet_tc_diurnal`)
+* **Kurulum:** `Fat-Tree k=6` (`45` OVS switch, `54` host), `1:27.00` ölçek, `bw = 37.04 Mbps`, `delay = 0.1 ms/hop`, `use_tc = True`, `shield = OFF`, `cooldown = 0.0s`.
+* **Sonuçlar (`18` faz, `90` örneklem):**
+  * Korelasyon: **`r = 0.936`** (simülatör `0.963` ile neredeyse birebir)
+  * Net tasarruf (`vs OSPF+EEE`): **`%9.89`** (`6021.1 W` vs `6682.0 W` `[SIMULATED_ENERGY]`) | `vs Max Şasi`: **`%15.32`**
+  * Kullanılan core kademeleri: **`[2, 4, 7, 8]`**
+  * Kayıp: **`17 / 18` fazda `%0.00`** (yalnızca `15:00 Burst_Jump` `2.5×` ani sıçramasında 4 ping paketi düştü; hemen sonraki fazda `8` core açılıp `%0.0` kayıp / `5.09 ms` RTT'ye döndü).
+  * Normal fazlarda (`15 / 18`) gerçek Ping RTT: **`2.31 – 5.64 ms`** (`Midday` ve `Peak_High`'da `u = 0.94–0.95` TBF *bufferbloat* gözlendi, `8` core oturduğunda `Peak_Max`'ta `15.45 ms`'ye indi).
+* **Çıktılar:** `results/mininet_tc_diurnal/` (`mininet_final_verification.png`, `mininet_final_results.json`, `mininet_final_trace.csv`, `controller.log`).
+
+### 7.2. Aynı `Cont-27G-LowLat` Ödülüyle `DQN vs PPO`, `3-Seed` ve `burst_prob=0.12` Deneyleri
+Tüm modeller `48.000` adım, **`use_safety_filter=False`**, **`reward_mode="physics_util"`** ve birebir aynı **`lowlat`** ödül fonksiyonuyla eğitilmiştir (`results/dqn_s42/`, `results/ppo_s101/`, `results/ppo_s202/`, `results/ppo_burst_s42/`).
+
+#### A. `diurnal_27g` (120 Adım)
+| Politika | Tasarruf (`vs OSPF+EEE`) | Ort. Gecikme | Kayıp | SLA | `r` | Core Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `OSPF (9/9)` | %0.00 | 1.116 ms | %0.0000 | %0.00 | 0.000 | 0 |
+| `Calib-Thresh (27G)` | %7.76 | 1.279 ms | %0.0000 | %0.00 | 0.960 | 12 |
+| `Util-Hysteresis` | %7.96 | 1.364 ms | %0.0000 | %0.00 | 0.855 | 17 |
+| **`DQN (seed=42)`** | **%8.31** | 1.373 ms | %0.0000 | %0.00 | 0.957 | 21 |
+| `PPO (seed=42, orijinal)` | **%8.50** | 1.356 ms | %0.0000 | %0.00 | 0.964 | 18 |
+| `PPO (seed=101)` | %6.14 | 1.213 ms | %0.0000 | %0.00 | 0.879 | 13 |
+| `PPO (seed=202)` | %7.90 | 1.348 ms | %0.0000 | %0.00 | 0.890 | 10 |
+| **`PPO (3-seed ort. ± std)`** | **`%7.51 ± %1.00`** | `1.306 ± 0.066 ms` | **%0.0000** | **%0.00** | **`0.911 ± 0.038`** | `13.7 ± 3.3` |
+| `PPO + burst=0.12 (seed=42)` | %5.75 | 1.216 ms | %0.0000 | %0.00 | 0.886 | 10 |
+
+#### B. `alibaba_27g` (162 Görülmemiş Test Adımı)
+| Politika | Tasarruf (`vs OSPF+EEE`) | Ort. Gecikme | **Kayıp** | **SLA İhlali** | `r` | Core Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `OSPF (9/9)` | %0.00 | 0.997 ms | %0.0000 | %0.00 | 0.000 | 0 |
+| `Calib-Thresh (27G)` | %7.88 | 1.366 ms | %0.0581 | %2.47 | 0.591 | 165 |
+| `Util-Hysteresis` | %8.11 | 1.384 ms | %0.0680 | %2.47 | 0.556 | 50 |
+| **`DQN (seed=42)`** | **%9.11** | 1.523 ms | %0.0840 | %3.70 | 0.556 | 126 |
+| `PPO (seed=42, orijinal)` | **%9.48** | 1.657 ms | %0.2258 | %6.17 | 0.614 | 148 |
+| `PPO (seed=101)` | %5.01 | 1.181 ms | %0.0680 | %1.23 | 0.543 | 104 |
+| `PPO (seed=202)` | %6.69 | 1.250 ms | %0.0580 | %1.23 | 0.525 | 85 |
+| **`PPO (3-seed ort. ± std)`** | **`%7.06 ± %1.84`** | `1.363 ± 0.210 ms` | **`%0.1173 ± %0.0768`** | **`%2.88 ± %2.33`** | **`0.561 ± 0.038`** | `112.3 ± 26.4` |
+| **`PPO + burst=0.12 (seed=42)`** | **`%5.75`** | **`1.162 ms`** | **`%0.0000`** | **`%0.62`** | **`0.586`** | **`84`** |
+
+**Temel Çıkarımlar:**
+1. **`PPO` 3 seed'in 3'ünde de** `diurnal_27g`'de **`%0.0000` kayıp, `%0.00` SLA** ve **`r = 0.911 ± 0.038`** üreterek yöntemin şansa bağlı olmadığını kanıtlamıştır.
+2. **Aynı ödülle `DQN` de son derece rekabetçidir** (`diurnal`: `%8.31`, `r = 0.957`; `alibaba`: `%9.11`, `%0.084` kayıp, `%3.70` SLA) — ancak orijinal `PPO (seed=42)` en yüksek tasarruf (`%8.50`/`%9.48`) ve korelasyon (`0.964`/`0.614`) dengesini vermiştir.
+3. **`burst_prob=0.12` (saf RL çözümü):** Hiçbir kalkan veya kural eklemeden yalnızca eğitim trafiğine ani sıçrama eklendiğinde `PPO`, gerçek **Alibaba PAI 2020** testinde **`%0.0000` kayıp**, **`%0.62` SLA** (162 adımda yalnızca 1 adım!), **`1.162 ms` ort. gecikme** ve **`84` Core Δ** elde ederek iki kalibre baseline'ı da QoS'te açık ara geçmiştir.
 
